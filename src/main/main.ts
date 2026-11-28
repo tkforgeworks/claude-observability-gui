@@ -12,15 +12,19 @@ import { app, BrowserWindow, Notification, ipcMain } from 'electron';
 import path from 'path';
 import type { LogConnectionStatus } from '../shared/ipc-types';
 import { initDatabase, closeDatabase } from './db/database';
+import { repriceUnpricedSessions } from './db/queries';
 import { registerIpcHandlers, unregisterIpcHandlers } from './ipc/handlers';
 import { ensureConfigFiles, loadSettings } from './config/configStore';
-import { createTray, destroyTray, updateTrayMenu } from './tray';
+import { createTray, destroyTray, updateTrayMenu, isTrayViable } from './tray';
+import { getAppIconPath } from './appIcon';
 import { queryTodaySummary } from './db/queries';
 import { JsonlImporter } from './importers/jsonlImporter';
 import { discoverLogPath, getLogPathStatus } from './services/logPathDiscovery';
+import { isCoworkLiveCapable } from './services/coworkAvailability';
 import { LogWatcher } from './services/logWatcher';
 import { UsageLimitWatcher } from './services/usageLimitWatcher';
 import { applyLaunchOnStartup } from './services/launchOnStartup';
+import { migrateLegacyUserData } from './services/legacyMigration';
 import { queryLatestUsageSnapshot } from './db/queries';
 
 let mainWindow: BrowserWindow | null = null;
@@ -42,8 +46,8 @@ function createMainWindow(): BrowserWindow {
     minWidth: 900,
     minHeight: 600,
     frame: false,
-    title: 'Claude Usage Monitor',
-    icon: path.join(app.getAppPath(), 'assets', 'icon.ico'),
+    title: 'COG',
+    icon: getAppIconPath(),
     webPreferences: {
       preload: path.join(__dirname, '../preload/preload.js'),
       contextIsolation: true,
@@ -63,14 +67,24 @@ function createMainWindow(): BrowserWindow {
   }
 
   mainWindow.once('ready-to-show', () => {
+    // CGUI-78: autostart launches pass --hidden to start in the tray.
+    // Honoured only when the tray is viable (CGUI-77) — a launch with no
+    // usable tray must show the window rather than start unreachable.
+    if (app.commandLine.hasSwitch('hidden') && isTrayViable()) {
+      console.log('[main] --hidden launch — starting in tray');
+      return;
+    }
     mainWindow?.show();
   });
 
   // Close behavior (CGUI-62): hide to tray or quit per the user's setting.
   // Read at close time so a change in Settings applies without a restart.
+  // Hiding additionally requires a viable tray (CGUI-77): with an empty tray
+  // icon (e.g. Linux before the PNG icon lands, or a missing asset) the
+  // hidden window would have no visible way back, stranding the process.
   mainWindow.on('close', (event) => {
     if (isQuitting) return;
-    if (loadSettings().minimizeToTrayOnClose) {
+    if (loadSettings().minimizeToTrayOnClose && isTrayViable()) {
       event.preventDefault();
       mainWindow?.hide();
     } else {
@@ -100,19 +114,25 @@ if (process.platform === 'win32') {
   // instead of the window icon. The packaged ID must match build.appId.
   app.setAppUserModelId(
     app.isPackaged
-      ? 'com.tkforgeworks.claude-usage-monitor'
-      : 'com.tkforgeworks.claude-usage-monitor.dev'
+      ? 'com.tkforgeworks.cog'
+      : 'com.tkforgeworks.cog.dev'
   );
 }
 
 // Dev/prod data isolation (CGUI-64): package.json has no top-level
 // productName, so dev and the installed build otherwise resolve the SAME
-// userData directory (%APPDATA%\claude-usage-monitor) and fight over the
+// userData directory (%APPDATA%\tkforgeworks-cog) and fight over the
 // Chromium cache profile and usage.db. Must run before anything consumes
 // userData (config files, database, window/session).
 if (!app.isPackaged) {
   app.setPath('userData', app.getPath('userData') + '-dev');
 }
+
+// One-time pre-rebrand data migration (CGUI-54): copies usage.db, settings
+// and dashboard config from the old claude-usage-monitor userData path into
+// the new one when missing there. Must run after the -dev override (so each
+// variant migrates its own data) and before the DB/config stores initialise.
+migrateLegacyUserData();
 
 // Single-instance lock (CGUI-63). Must come after the userData override —
 // the lock is scoped to the userData path, which is exactly what lets a dev
@@ -143,6 +163,15 @@ app.whenReady().then(() => {
 
   // Initialise database — must happen before IPC handlers are registered
   const db = initDatabase();
+
+  // Price sessions left NULL by a model the pricing table has since learned
+  // (CGUI-137) — the scan reprices the rest, but not ones whose JSONL is gone
+  try {
+    const repriced = repriceUnpricedSessions(db);
+    if (repriced > 0) console.log(`[main] Repriced ${repriced} previously unpriced session(s)`);
+  } catch (err) {
+    console.error('[main] Repricing unpriced sessions failed:', err);
+  }
 
   // Register all IPC handlers
   registerIpcHandlers(db);
@@ -181,8 +210,12 @@ app.whenReady().then(() => {
     try {
       const today = queryTodaySummary(db);
       const usage = queryLatestUsageSnapshot(db);
+      // "Today:" is today-scoped, so historical-only installs count code alone —
+      // the tray must never report sessions the Today view doesn't show (CGUI-83).
+      // Cheap, cached check — this runs per LogWatcher event (CGUI-93).
+      const coworkLive = isCoworkLiveCapable();
       updateTrayMenu(win, {
-        sessionCount: today.sessionCount,
+        sessionCount: coworkLive ? today.sessionCount : today.codeSessionCount,
         costUsd: today.codeCostUsd ?? undefined,
         usageSnapshot: usage ?? undefined,
       });
@@ -209,10 +242,14 @@ app.whenReady().then(() => {
     });
   });
   logWatcher.on('disconnected', (reason: string) => {
+    // Carry the platform gate on pushes too (CGUI-93): `stop()` emits
+    // 'stopped' during a retry on a non-win32 host, and without this the
+    // renderer read that as an offline/error state rather than "n/a".
     sendToRenderer('logWatcher:connectionStatus', {
       connected: false,
       path: null,
       reason,
+      unsupported: getLogPathStatus().source === 'unsupported-platform',
     });
   });
   logWatcher.start();
@@ -231,14 +268,18 @@ app.whenReady().then(() => {
     }
     await logWatcher.start();
     const status = getLogPathStatus();
+    const unsupported = status.source === 'unsupported-platform';
     return {
       connected: logWatcher.watching,
       path: logWatcher.watching ? status.path : null,
       reason: logWatcher.watching
         ? null
-        : status.source === 'not-found'
-          ? 'Claude Desktop log not found — is Claude Desktop installed?'
-          : `Log path invalid: ${status.path ?? 'unknown'}`,
+        : unsupported
+          ? 'Claude Desktop integration is not available on this platform'
+          : status.source === 'not-found'
+            ? 'Claude Desktop log not found — is Claude Desktop installed?'
+            : `Log path invalid: ${status.path ?? 'unknown'}`,
+      unsupported,
     };
   });
 
@@ -323,6 +364,10 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  // Under systemd autostart stdout lands in the unit's journal, so this line
+  // is how a logout is seen taking the quit path rather than a signal death
+  // (CGUI-142).
+  console.log('[main] will-quit: cleaning up');
   if (importerInterval) clearInterval(importerInterval);
   if (stalenessInterval) clearInterval(stalenessInterval);
   if (logWatcher) logWatcher.stop();

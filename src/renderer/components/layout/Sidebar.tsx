@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { NavLink } from 'react-router-dom';
 import type { ViewId } from '../../../shared/ipc-types';
 import { useDashboardConfig } from '../../contexts/DashboardConfigContext';
+import { useCoworkAvailability } from '../../hooks/useCoworkAvailability';
 import { Icons } from '../common/Icons';
 
 interface NavItem {
@@ -104,7 +105,10 @@ function GearMark({ size = 20 }: { size?: number }): React.JSX.Element {
 
 export default function Sidebar(): React.JSX.Element {
   const { config } = useDashboardConfig();
+  const availability = useCoworkAvailability();
   const [watcherConnected, setWatcherConnected] = useState(false);
+  // "n/a" rather than "offline" on platforms without Claude Desktop (CGUI-75)
+  const [watcherUnsupported, setWatcherUnsupported] = useState(false);
 
   // Seed from the current status, then track pushes. Without the initial
   // fetch the dot claimed "offline" until the next connection event, which
@@ -112,7 +116,11 @@ export default function Sidebar(): React.JSX.Element {
   useEffect(() => {
     let cancelled = false;
     window.api.logPath.getStatus()
-      .then(status => { if (!cancelled) setWatcherConnected(status.valid); })
+      .then(status => {
+        if (cancelled) return;
+        setWatcherConnected(status.valid);
+        setWatcherUnsupported(status.source === 'unsupported-platform');
+      })
       .catch(() => {});
     return () => { cancelled = true; };
   }, []);
@@ -120,6 +128,9 @@ export default function Sidebar(): React.JSX.Element {
   useEffect(() => {
     return window.api.onLogWatcherConnection((status) => {
       setWatcherConnected(status.connected);
+      // Pushes carry the platform gate as well (CGUI-93) — an override that
+      // was watching and then got removed must fall back to "n/a", not "offline"
+      if (status.unsupported !== undefined) setWatcherUnsupported(status.unsupported);
     });
   }, []);
 
@@ -148,6 +159,11 @@ export default function Sidebar(): React.JSX.Element {
       ? config.views.filter(v => !v.visible).map(v => v.id)
       : []
   );
+  // Same mechanism as dashboard-hidden views; null (unknown) keeps the entry
+  // so Windows never sees it blink out during the availability fetch (CGUI-82)
+  if (availability !== null && !availability.available) {
+    hiddenIds.add('cowork');
+  }
   const visibleIds = new Set<ViewId>(
     NAV_SECTIONS.flatMap(s => s.items).map(i => i.id).filter(id => !hiddenIds.has(id))
   );
@@ -212,7 +228,7 @@ export default function Sidebar(): React.JSX.Element {
             animation: watcherConnected ? 'pulse 2s infinite' : 'none',
             flexShrink: 0,
           }} />
-          <span>{watcherConnected ? 'watcher live' : 'watcher offline'}</span>
+          <span>{watcherConnected ? 'watcher live' : watcherUnsupported ? 'watcher n/a' : 'watcher offline'}</span>
         </div>
         <NavLink
           to="/settings"

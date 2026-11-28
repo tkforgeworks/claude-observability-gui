@@ -32,8 +32,11 @@ import type {
   ChatMemoryEntry,
   ChatDayCount,
   ProjectAggregate,
+  UnpricedModel,
 } from '../../shared/ipc-types';
 import { getDatabasePath } from './database';
+import { calculateCacheSavings, recalculateCost } from '../importers/costCalculator';
+import { getPricing } from '../config/pricing';
 import * as fs from 'fs';
 
 /**
@@ -93,12 +96,13 @@ export function queryCodeSessionsByProject(
  */
 export function queryTodaySummary(db: Database.Database): TodaySummary {
   // Rolling 24-hour window from now
-  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const cutoffDate = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const cutoff = cutoffDate.toISOString();
 
   // Code sessions active in the last 24h:
   // started in window, OR ended in window, OR still running (ended_at IS NULL) and started before now
-  const codeRow = db.prepare<[string, string], { cnt: number; total_cost: number | null }>(`
-    SELECT COUNT(*) as cnt, SUM(cost_usd) as total_cost
+  const codeRow = db.prepare<[string, string], { cnt: number }>(`
+    SELECT COUNT(*) as cnt
     FROM code_sessions
     WHERE started_at >= ?
        OR (ended_at IS NOT NULL AND ended_at >= ?)
@@ -106,7 +110,41 @@ export function queryTodaySummary(db: Database.Database): TodaySummary {
   `).get(cutoff, cutoff);
 
   const codeSessionCount = codeRow?.cnt ?? 0;
-  const codeCostUsd = codeRow?.total_cost ?? null;
+
+  // Cost in the window from hourly buckets (CGUI-87): a session row spans its
+  // whole lifetime, so summing cost_usd over "active in window" sessions
+  // attributed a multi-day session's entire cost to today. Buckets attribute
+  // usage to when it happened. The cutoff is floored to the hour so the
+  // boundary bucket counts in full (bounded overstatement of < 1 bucket-hour,
+  // vs. days of overstatement before).
+  const hourCutoffDate = new Date(cutoffDate);
+  hourCutoffDate.setUTCMinutes(0, 0, 0);
+  const hourCutoff = hourCutoffDate.toISOString();
+
+  const hourCostRow = db.prepare<[string], { total_cost: number | null }>(`
+    SELECT SUM(cost_usd) as total_cost
+    FROM code_session_hours
+    WHERE hour_start >= ?
+  `).get(hourCutoff);
+
+  // Legacy fallback: sessions with no hourly rows yet (imported before the
+  // CGUI-87 migration and not yet rescanned, or JSONL since deleted) keep the
+  // old whole-session attribution rather than vanishing. Self-heals on the
+  // next scan for any session whose JSONL still exists.
+  const legacyCostRow = db.prepare<[string, string], { total_cost: number | null }>(`
+    SELECT SUM(cost_usd) as total_cost
+    FROM code_sessions
+    WHERE session_id NOT IN (SELECT DISTINCT session_id FROM code_session_hours)
+      AND (started_at >= ?
+       OR (ended_at IS NOT NULL AND ended_at >= ?)
+       OR (ended_at IS NULL AND started_at IS NOT NULL))
+  `).get(cutoff, cutoff);
+
+  const hourCost = hourCostRow?.total_cost ?? null;
+  const legacyCost = legacyCostRow?.total_cost ?? null;
+  const codeCostUsd = hourCost == null && legacyCost == null
+    ? null
+    : (hourCost ?? 0) + (legacyCost ?? 0);
 
   // Cowork sessions active in the last 24h
   const coworkRow = db.prepare<[string, string], { cnt: number }>(`
@@ -242,6 +280,19 @@ export function queryCoworkTurns(
     ORDER BY started_at ASC
   `);
   return stmt.all(sessionId) as CoworkTurn[];
+}
+
+/**
+ * Whether any Cowork-surface data exists at all — cowork_sessions or
+ * app_sessions (both arrive via LogWatcher live collection or a CGUI-49
+ * import). Feeds the availability model's 'historical' mode (CGUI-81).
+ */
+export function queryHasCoworkData(db: Database.Database): boolean {
+  const row = db.prepare(`
+    SELECT (EXISTS (SELECT 1 FROM cowork_sessions)
+         OR EXISTS (SELECT 1 FROM app_sessions)) AS has_data
+  `).get() as { has_data: number };
+  return row.has_data === 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -599,29 +650,32 @@ export function queryCacheEfficiency(
                ELSE 0 END DESC
   `).all(today, today);
 
-  // Per-session savings: cache_read_tokens * (inputRate - cacheReadRate) / 1M
-  // Grouped by project to avoid per-row iteration in JS.
+  // Savings = cache_read_tokens × (inputRate − cacheReadRate) per model.
+  // Rates come from PRICING_TABLE via calculateCacheSavings (CGUI-109) —
+  // the previous SQL CASE expression hardcoded three models and silently
+  // priced every other one (Fable 5.1's 0.025× cache reads included) at the
+  // Sonnet 4.6 rate. Grouping by (project, model) keeps the JS side to one
+  // multiply per distinct pair.
   const savingsRows = db.prepare<[string, string], {
     project_path: string | null;
-    savings: number | null;
+    model: string | null;
+    cache_read: number;
   }>(`
-    SELECT project_path,
-           SUM(
-             COALESCE(cache_read_tokens, 0) *
-             CASE model
-               WHEN 'claude-opus-4-6'           THEN (5.0 - 0.5)  / 1000000.0
-               WHEN 'claude-sonnet-4-6'         THEN (3.0 - 0.3)  / 1000000.0
-               WHEN 'claude-haiku-4-5-20251001' THEN (1.0 - 0.1)  / 1000000.0
-               ELSE (3.0 - 0.3) / 1000000.0
-             END
-           ) as savings
+    SELECT project_path, model,
+           SUM(COALESCE(cache_read_tokens, 0)) as cache_read
     FROM code_sessions
     WHERE DATE(started_at, 'localtime') >= DATE(?, ${daysBack})
       AND DATE(started_at, 'localtime') <= DATE(?)
-    GROUP BY project_path
+    GROUP BY project_path, model
   `).all(today, today);
 
-  const savingsMap = new Map(savingsRows.map(r => [r.project_path, r.savings ?? 0]));
+  const savingsMap = new Map<string | null, number>();
+  for (const r of savingsRows) {
+    if (r.cache_read <= 0) continue;
+    // Unknown (or NULL) model → zero savings, never another model's rate.
+    const saved = r.model ? calculateCacheSavings(r.model, r.cache_read) : null;
+    savingsMap.set(r.project_path, (savingsMap.get(r.project_path) ?? 0) + (saved ?? 0));
+  }
 
   return rows.map(r => {
     const denominator = r.cache_read + r.input;
@@ -713,33 +767,66 @@ export function queryDailyCosts(
   const today = localDateStr();
   const daysBack = `'-${totalDays - 1} days'`;
 
-  const rows = db.prepare<[string, string], {
+  // Session counts stay keyed by start day (a session "belongs" to the day it
+  // started); cost comes from hourly buckets (CGUI-87) so a multi-day session
+  // spreads its spend over the days it was actually used instead of dumping
+  // its lifetime total on the start day.
+  const countRows = db.prepare<[string, string], {
     date: string;
-    cost: number;
     cnt: number;
   }>(`
     SELECT DATE(started_at, 'localtime') as date,
-           SUM(COALESCE(cost_usd, 0)) as cost,
            COUNT(*) as cnt
     FROM code_sessions
     WHERE DATE(started_at, 'localtime') >= DATE(?, ${daysBack})
       AND DATE(started_at, 'localtime') <= DATE(?)
     GROUP BY DATE(started_at, 'localtime')
-    ORDER BY date ASC
   `).all(today, today);
 
-  const dataMap = new Map(rows.map(r => [r.date, r]));
+  const hourCostRows = db.prepare<[string, string], {
+    date: string;
+    cost: number;
+  }>(`
+    SELECT DATE(hour_start, 'localtime') as date,
+           SUM(COALESCE(cost_usd, 0)) as cost
+    FROM code_session_hours
+    WHERE DATE(hour_start, 'localtime') >= DATE(?, ${daysBack})
+      AND DATE(hour_start, 'localtime') <= DATE(?)
+    GROUP BY DATE(hour_start, 'localtime')
+  `).all(today, today);
+
+  // Legacy fallback, same rationale as queryTodaySummary: sessions without
+  // hourly rows keep whole-cost-on-start-day attribution until a rescan
+  // provides better data.
+  const legacyCostRows = db.prepare<[string, string], {
+    date: string;
+    cost: number;
+  }>(`
+    SELECT DATE(started_at, 'localtime') as date,
+           SUM(COALESCE(cost_usd, 0)) as cost
+    FROM code_sessions
+    WHERE session_id NOT IN (SELECT DISTINCT session_id FROM code_session_hours)
+      AND DATE(started_at, 'localtime') >= DATE(?, ${daysBack})
+      AND DATE(started_at, 'localtime') <= DATE(?)
+    GROUP BY DATE(started_at, 'localtime')
+  `).all(today, today);
+
+  const countMap = new Map(countRows.map(r => [r.date, r.cnt]));
+  const costMap = new Map<string, number>();
+  for (const r of [...hourCostRows, ...legacyCostRows]) {
+    costMap.set(r.date, (costMap.get(r.date) ?? 0) + r.cost);
+  }
 
   const result: DailyCostData[] = [];
   for (let i = totalDays - 1; i >= 0; i--) {
     const d = new Date();
     d.setDate(d.getDate() - i);
     const dateStr = localDateStr(d);
-    const row = dataMap.get(dateStr);
+    const cost = costMap.get(dateStr);
     result.push({
       date: dateStr,
-      costUsd: row ? Math.round(row.cost * 10000) / 10000 : 0,
-      sessionCount: row?.cnt ?? 0,
+      costUsd: cost != null ? Math.round(cost * 10000) / 10000 : 0,
+      sessionCount: countMap.get(dateStr) ?? 0,
     });
   }
   return result;
@@ -944,15 +1031,20 @@ export function queryUsagePatterns(
   const today = localDateStr();
   const daysBack = `'-${days - 1} days'`;
 
-  // All session timestamps and costs within range
+  // All session timestamps and costs within range. `day` is the LOCAL
+  // calendar day (CGUI-110): the streak/active-day scaffold below is keyed on
+  // localDateStr(), so the active set must be too — a UTC slice of started_at
+  // put evening sessions on the next day and broke streaks on days that had
+  // activity (the CGUI-52 bug class).
   const sessions = db.prepare<[string, string, string, string], {
     started_at: string;
+    day: string;
     cost: number;
   }>(`
-    SELECT started_at, COALESCE(cost_usd, 0) as cost FROM code_sessions
+    SELECT started_at, DATE(started_at, 'localtime') as day, COALESCE(cost_usd, 0) as cost FROM code_sessions
     WHERE DATE(started_at, 'localtime') >= DATE(?, ${daysBack}) AND DATE(started_at, 'localtime') <= DATE(?)
     UNION ALL
-    SELECT started_at, 0 as cost FROM cowork_sessions
+    SELECT started_at, DATE(started_at, 'localtime') as day, 0 as cost FROM cowork_sessions
     WHERE DATE(started_at, 'localtime') >= DATE(?, ${daysBack}) AND DATE(started_at, 'localtime') <= DATE(?)
   `).all(today, today, today, today);
 
@@ -968,7 +1060,7 @@ export function queryUsagePatterns(
     const d = new Date(s.started_at);
     hourly[d.getHours()]++;
     daily[d.getDay()]++;
-    activeDateSet.add(s.started_at.slice(0, 10));
+    activeDateSet.add(s.day);
     totalCost += s.cost;
   }
 
@@ -1044,16 +1136,43 @@ export function queryUsagePatterns(
 /** Bookkeeping, not user data — never shown in the Settings row counts. */
 const INTERNAL_TABLES = new Set(['meta']);
 
-export function queryTableCounts(db: Database.Database): Record<string, number> {
-  // Discovered from the schema rather than hardcoded. The old fixed list
-  // silently omitted usage_snapshots, and every future table would have been
-  // invisible in the Data tab until someone remembered to add it here as
-  // well as to the renderer's label map (CGUI-70).
-  const tables = (db
+/**
+ * Every user-data table in the schema, discovered from sqlite_master rather
+ * than hardcoded. The old fixed lists silently omitted usage_snapshots and
+ * code_session_hours (CGUI-70 for the Data tab counts, CGUI-111 for Clear
+ * Database), and every future table would have been invisible/unclearable
+ * until someone remembered to add it by hand. Table names come from the
+ * schema, not user input, so interpolating them into SQL is safe.
+ */
+export function listDataTables(db: Database.Database): string[] {
+  return (db
     .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
     .all() as { name: string }[])
     .map(r => r.name)
     .filter(name => !INTERNAL_TABLES.has(name));
+}
+
+/**
+ * Empties every user-data table (Settings → Data → Clear Database). The meta
+ * table (schema_version, watcher offsets) is left alone. Foreign-key checks
+ * are deferred to commit so the alphabetical sqlite_master order works
+ * regardless of parent/child relationships (cowork_sessions sorts before
+ * cowork_turns).
+ */
+export function clearAllData(db: Database.Database): string[] {
+  const tables = listDataTables(db);
+  db.transaction(() => {
+    // Only meaningful inside a transaction; resets automatically at commit.
+    db.pragma('defer_foreign_keys = ON');
+    for (const table of tables) {
+      db.exec(`DELETE FROM "${table}"`);
+    }
+  })();
+  return tables;
+}
+
+export function queryTableCounts(db: Database.Database): Record<string, number> {
+  const tables = listDataTables(db);
 
   const counts: Record<string, number> = {};
   for (const table of tables) {
@@ -1122,6 +1241,84 @@ export function recalculateAllCosts(db: Database.Database): void {
   // 2. For each row, call costCalculator.calculateCost(...)
   // 3. Batch UPDATE in a single transaction
   throw new UnsupportedOperationError('recalculateAllCosts');
+}
+
+/**
+ * Prices sessions stored with a NULL cost whose model has since been added to
+ * the pricing table (CGUI-137), in both code_sessions and code_session_hours.
+ *
+ * Sessions whose JSONL still exists are repriced exactly by the next scan
+ * (every upsert rewrites cost_usd); this covers the ones Claude Code has
+ * already cleaned up. Stored rows don't keep the 5m/1h cache-write split, so
+ * every cache write is priced at the 5-minute rate — a slight undercount
+ * rather than leaving the session out of totals entirely. They don't keep
+ * per-request models either (CGUI-144), so the whole session is priced at its
+ * first model: a session left unpriced by a subagent's model is only repriced
+ * once that model has pricing, and then at the parent's rates.
+ *
+ * Returns the number of sessions repriced.
+ */
+export function repriceUnpricedSessions(db: Database.Database): number {
+  type Row = {
+    model: string;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cache_creation_tokens: number | null;
+    cache_read_tokens: number | null;
+  };
+
+  const sessions = db.prepare<[], Row & { session_id: string; unpriced_model: string | null }>(`
+    SELECT session_id, model, unpriced_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
+    FROM code_sessions
+    WHERE cost_usd IS NULL AND model IS NOT NULL
+  `).all().filter((r) =>
+    getPricing(r.model) !== null &&
+    (r.unpriced_model === null || getPricing(r.unpriced_model) !== null)
+  );
+
+  if (sessions.length === 0) return 0;
+
+  const hoursFor = db.prepare<[string], Row & { id: number }>(`
+    SELECT h.id, s.model, h.input_tokens, h.output_tokens, h.cache_creation_tokens, h.cache_read_tokens
+    FROM code_session_hours h
+    JOIN code_sessions s ON s.session_id = h.session_id
+    WHERE h.session_id = ? AND h.cost_usd IS NULL
+  `);
+  const updateSession = db.prepare(
+    `UPDATE code_sessions SET cost_usd = ?, unpriced_model = NULL WHERE session_id = ?`
+  );
+  const updateHour = db.prepare(`UPDATE code_session_hours SET cost_usd = ? WHERE id = ?`);
+
+  const price = (r: Row) => recalculateCost(
+    r.model, r.input_tokens, r.output_tokens, r.cache_creation_tokens, r.cache_read_tokens
+  );
+
+  db.transaction(() => {
+    for (const s of sessions) {
+      updateSession.run(price(s), s.session_id);
+      for (const h of hoursFor.all(s.session_id)) updateHour.run(price(h), h.id);
+    }
+  })();
+
+  return sessions.length;
+}
+
+/**
+ * Models that have Code sessions but no pricing entry (CGUI-137). Their
+ * sessions are stored with a NULL cost and drop out of every total, so the
+ * renderer surfaces them instead of letting spend under-report silently.
+ * Names unpriced_model when set (CGUI-144: a subagent's model left the
+ * session unpriced), else the session's own model (pre-v9 rows included).
+ */
+export function queryUnpricedModels(db: Database.Database): UnpricedModel[] {
+  const rows = db.prepare<[], { model: string; sessionCount: number }>(`
+    SELECT COALESCE(unpriced_model, model) AS model, COUNT(*) AS sessionCount
+    FROM code_sessions
+    WHERE cost_usd IS NULL AND COALESCE(unpriced_model, model) IS NOT NULL
+    GROUP BY COALESCE(unpriced_model, model)
+    ORDER BY sessionCount DESC
+  `).all();
+  return rows.filter((r) => getPricing(r.model) === null);
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,9 +1461,23 @@ export function queryChatProjectHeatmap(
 // ---------------------------------------------------------------------------
 
 /**
+ * Project-key expression (CGUI-89): the key decides which sessions roll up
+ * into one project row. Case semantics follow the *path's* origin, not the
+ * host platform, because a DB can hold both (CGUI-49 bundles imported from a
+ * Windows machine carry `C:\...` paths): POSIX absolute paths (leading `/`)
+ * key exactly, so case-distinct Linux directories stay distinct projects;
+ * anything else (drive-letter, UNC) is case-folded as before, since Windows
+ * filesystems are case-insensitive.
+ */
+export function projectKeySql(col: string): string {
+  return `CASE WHEN ${col} LIKE '/%' THEN ${col} ELSE LOWER(${col}) END`;
+}
+
+/**
  * Returns per-project aggregates combining code_sessions and cowork_sessions
- * by project_path (case-insensitive on Windows). Includes cost, token totals,
- * session counts, date range, active days, and model breakdown.
+ * by project_path (case-insensitive for Windows-style paths, exact for POSIX
+ * paths — see projectKeySql). Includes cost, token totals, session counts,
+ * date range, active days, and model breakdown.
  */
 export function queryProjectAggregates(
   db: Database.Database,
@@ -1275,7 +1486,7 @@ export function queryProjectAggregates(
   const today = localDateStr();
   const daysBack = `'-${days - 1} days'`;
 
-  // Code session aggregates per project_path (lowercased for Windows)
+  // Code session aggregates per project key (see projectKeySql)
   const codeRows = db.prepare<[string, string], {
     project_key: string;
     project_path: string;
@@ -1289,7 +1500,7 @@ export function queryProjectAggregates(
     last_active: string;
     active_days: number;
   }>(`
-    SELECT LOWER(project_path) AS project_key,
+    SELECT ${projectKeySql('project_path')} AS project_key,
            project_path,
            SUM(COALESCE(cost_usd, 0)) AS total_cost,
            SUM(COALESCE(input_tokens, 0)) AS input_tokens,
@@ -1307,16 +1518,18 @@ export function queryProjectAggregates(
     GROUP BY project_key
   `).all(today, today);
 
-  // Cowork session aggregates per project_path (lowercased)
+  // Cowork session aggregates per project key (see projectKeySql)
   const coworkRows = db.prepare<[string, string], {
     project_key: string;
+    project_path: string;
     session_count: number;
     turn_count: number;
     first_seen: string;
     last_active: string;
     active_days: number;
   }>(`
-    SELECT LOWER(cs.project_path) AS project_key,
+    SELECT ${projectKeySql('cs.project_path')} AS project_key,
+           cs.project_path AS project_path,
            COUNT(DISTINCT cs.session_id) AS session_count,
            COUNT(ct.id) AS turn_count,
            MIN(cs.started_at) AS first_seen,
@@ -1336,7 +1549,7 @@ export function queryProjectAggregates(
     model: string;
     cnt: number;
   }>(`
-    SELECT LOWER(project_path) AS project_key,
+    SELECT ${projectKeySql('project_path')} AS project_key,
            COALESCE(model, 'unknown') AS model,
            COUNT(*) AS cnt
     FROM code_sessions
@@ -1364,7 +1577,7 @@ export function queryProjectAggregates(
     const code = codeMap.get(key);
     const cowork = coworkMap.get(key);
 
-    const projectPath = code?.project_path ?? cowork?.project_key ?? key;
+    const projectPath = code?.project_path ?? cowork?.project_path ?? key;
     const firstSeen = [code?.first_seen, cowork?.first_seen].filter(Boolean).sort()[0] ?? '';
     const lastActive = [code?.last_active, cowork?.last_active].filter(Boolean).sort().reverse()[0] ?? '';
 

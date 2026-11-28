@@ -1,13 +1,25 @@
 /**
  * System tray icon and context menu.
- * @see §9 "System Tray" wireframe in 04-wireframes.md
+ * @see §9 "System Tray" wireframe in docs/archive/04-wireframes.md
  */
 
 import { app, Menu, Tray, BrowserWindow, nativeImage } from 'electron';
-import path from 'path';
 import type { UsageSnapshot } from '../shared/ipc-types';
+import { getAppIconPath } from './appIcon';
 
 let tray: Tray | null = null;
+
+/**
+ * Whether the tray was created with a real (non-empty) icon. An empty-icon
+ * tray renders as an invisible slot on Linux, so a window hidden "to tray"
+ * would be unreachable — the close handler falls back to quitting instead
+ * (CGUI-77).
+ */
+let trayViable = false;
+
+export function isTrayViable(): boolean {
+  return trayViable;
+}
 
 /**
  * Creates the system tray icon with a right-click context menu.
@@ -24,18 +36,19 @@ let tray: Tray | null = null;
  *   Quit
  */
 export function createTray(mainWindow: BrowserWindow): Tray {
-  const iconPath = path.join(app.getAppPath(), 'assets', 'icon.ico');
+  const iconPath = getAppIconPath();
   let icon = nativeImage.createFromPath(iconPath);
+  trayViable = !icon.isEmpty();
   if (icon.isEmpty()) {
     console.warn(`[tray] Icon not found at ${iconPath}, using empty placeholder`);
     icon = nativeImage.createEmpty();
   } else {
-    // Downscale the 256×256 app icon for the system tray slot
+    // Downscale the full-size app icon for the system tray slot
     icon = icon.resize({ width: 16, height: 16, quality: 'best' });
   }
 
   tray = new Tray(icon);
-  tray.setToolTip('Claude Usage Monitor');
+  tray.setToolTip('COG');
 
   updateTrayMenu(mainWindow);
 
@@ -134,4 +147,5 @@ export function destroyTray(): void {
     tray.destroy();
     tray = null;
   }
+  trayViable = false;
 }

@@ -158,21 +158,71 @@ export interface DashboardConfig {
 // Cleanup Warning
 // ---------------------------------------------------------------------------
 
+/**
+ * Whether launch-on-startup will actually fire (CGUI-139). Linux only: on
+ * standalone compositors the XDG autostart entry is written but nothing runs
+ * it, so the user needs the command to add to their own startup config.
+ * All fields are null off Linux.
+ */
+export interface AutostartInfo {
+  /** Raw XDG_CURRENT_DESKTOP, e.g. "Hyprland" or "ubuntu:GNOME" */
+  desktop: string | null;
+  likelyHonoured: boolean | null;
+  /** Shell-ready login command (null in dev builds, which never autostart) */
+  command: string | null;
+}
+
 export interface CleanupWarning {
   cleanupPeriodDays: number | null;
   warningNeeded: boolean;
+}
+
+/** A model with Code sessions but no pricing entry — their cost is NULL (CGUI-137). */
+export interface UnpricedModel {
+  model: string;
+  sessionCount: number;
 }
 
 // ---------------------------------------------------------------------------
 // Log Path Discovery
 // ---------------------------------------------------------------------------
 
-export type LogPathSource = 'auto-discovered' | 'settings-override' | 'not-found';
+export type LogPathSource = 'auto-discovered' | 'settings-override' | 'not-found' | 'unsupported-platform';
 
 export interface LogPathStatus {
   path: string | null;
   source: LogPathSource;
   valid: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Cowork Availability (CGUI-81)
+// ---------------------------------------------------------------------------
+
+/**
+ * 'live' — collection is possible on this install (supported platform or
+ * logFilePath override); surfaces may reference live tracking.
+ * 'historical' — stored data only (e.g. a CGUI-49 import); surfaces show the
+ * data but must never imply live collection.
+ * 'none' — nothing to show and nothing will be collected.
+ */
+export type CoworkAvailabilityMode = 'live' | 'historical' | 'none';
+
+/**
+ * Single source of truth for "is Cowork a thing on this install?" (CGUI-81).
+ * Renderers consume this via useCoworkAvailability() — never process.platform
+ * sniffing or per-view re-derivation.
+ */
+export interface CoworkAvailability {
+  /** True unless mode is 'none' — whether Cowork surfaces have anything to say. */
+  available: boolean;
+  mode: CoworkAvailabilityMode;
+  /** Claude Desktop exists on this platform (win32). */
+  platformSupported: boolean;
+  /** A logFilePath settings override is set (CGUI-75 escape hatch). */
+  overrideActive: boolean;
+  /** cowork_sessions or app_sessions has at least one row. */
+  hasHistoricalData: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -379,6 +429,11 @@ export interface LogConnectionStatus {
   connected: boolean;
   path: string | null;
   reason: string | null;
+  /**
+   * Claude Desktop (and therefore its log) does not exist on this platform
+   * (CGUI-75). Renderers treat this as an informational state, never an error.
+   */
+  unsupported?: boolean;
 }
 
 export interface DatabaseStats {
@@ -438,9 +493,12 @@ export interface LogEvent {
 export interface ElectronApi {
   app: {
     getVersion(): Promise<string>;
+    /** `process.platform` of the main process — for platform-conditional UI copy (CGUI-77). */
+    getPlatform(): Promise<NodeJS.Platform>;
     /** False in a dev run — the sidebar marks those so a dev window and the
      *  installed one are distinguishable when both are open (CGUI-73). */
     isPackaged(): Promise<boolean>;
+    getAutostartInfo(): Promise<AutostartInfo>;
   };
   windowControls: {
     minimize(): void;
@@ -475,6 +533,10 @@ export interface ElectronApi {
     getByDateRange(range: DateRange): Promise<CodeSession[]>;
     getByProject(project: string, range: DateRange): Promise<CodeSession[]>;
     getCleanupWarning(): Promise<CleanupWarning>;
+    getUnpricedModels(): Promise<UnpricedModel[]>;
+  };
+  cowork: {
+    getAvailability(): Promise<CoworkAvailability>;
   };
   coworkSessions: {
     getSummaryToday(): Promise<TodaySummary>;

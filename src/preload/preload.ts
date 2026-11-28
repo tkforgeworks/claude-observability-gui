@@ -10,6 +10,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   ElectronApi,
+  AutostartInfo,
   CacheEfficiencyData,
   DailyCostData,
   ModelMixDay,
@@ -24,12 +25,14 @@ import type {
   DateRange,
   AppSettings,
   CleanupWarning,
+  UnpricedModel,
   ConfigPaths,
   DashboardConfig,
   LogEvent,
   LogHealthStatus,
   LogConnectionStatus,
   LogPathStatus,
+  CoworkAvailability,
   ImportSummary,
   SyncStatus,
   ChatConversationCount,
@@ -47,8 +50,14 @@ const api: ElectronApi = {
     getVersion(): Promise<string> {
       return ipcRenderer.invoke('app:getVersion');
     },
+    getPlatform(): Promise<NodeJS.Platform> {
+      return ipcRenderer.invoke('app:getPlatform');
+    },
     isPackaged(): Promise<boolean> {
       return ipcRenderer.invoke('app:isPackaged');
+    },
+    getAutostartInfo(): Promise<AutostartInfo> {
+      return ipcRenderer.invoke('app:getAutostartInfo');
     },
   },
 
@@ -91,6 +100,15 @@ const api: ElectronApi = {
   logPath: {
     getStatus(): Promise<LogPathStatus> {
       return ipcRenderer.invoke('logPath:getStatus');
+    },
+  },
+
+  // -------------------------------------------------------------------------
+  // cowork
+  // -------------------------------------------------------------------------
+  cowork: {
+    getAvailability(): Promise<CoworkAvailability> {
+      return ipcRenderer.invoke('cowork:getAvailability');
     },
   },
 
@@ -151,6 +169,9 @@ const api: ElectronApi = {
     },
     getCleanupWarning(): Promise<CleanupWarning> {
       return ipcRenderer.invoke('codeSessions:getCleanupWarning');
+    },
+    getUnpricedModels(): Promise<UnpricedModel[]> {
+      return ipcRenderer.invoke('codeSessions:getUnpricedModels');
     },
   },
 

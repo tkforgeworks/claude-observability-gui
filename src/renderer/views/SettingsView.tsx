@@ -1,9 +1,11 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import type { ConfigPaths, LogPathStatus, DashboardConfig, ViewId, TrendsWidgetId, DatabaseStats, BackupResult } from '../../shared/ipc-types';
+import type { AutostartInfo, ConfigPaths, LogPathStatus, DashboardConfig, ViewId, TrendsWidgetId, DatabaseStats, BackupResult } from '../../shared/ipc-types';
 import { useDashboardConfig } from '../contexts/DashboardConfigContext';
+import { invalidateCoworkAvailability, useCoworkAvailability } from '../hooks/useCoworkAvailability';
 import Loading from '../components/common/Loading';
 import { formatBytes, formatDateFull } from '../utils/format';
+import { COWORK_ONLY_WIDGETS } from '../utils/coworkOnlyWidgets';
 import {
   DndContext,
   closestCenter,
@@ -208,10 +210,22 @@ const statusBadgeStyles = (color: string): React.CSSProperties => ({
   letterSpacing: '0.3px',
   textTransform: 'uppercase',
   fontFamily: '"Poppins", sans-serif',
-  backgroundColor: color === 'green' ? 'rgba(74, 222, 128, 0.12)' : color === 'amber' ? 'rgba(251, 191, 36, 0.12)' : 'rgba(248, 113, 113, 0.12)',
-  color: color === 'green' ? 'var(--success)' : color === 'amber' ? 'var(--warning)' : 'var(--error)',
-  border: `1px solid ${color === 'green' ? 'rgba(74, 222, 128, 0.25)' : color === 'amber' ? 'rgba(251, 191, 36, 0.25)' : 'rgba(248, 113, 113, 0.25)'}`,
+  backgroundColor: color === 'green' ? 'rgba(74, 222, 128, 0.12)' : color === 'amber' ? 'rgba(251, 191, 36, 0.12)' : color === 'gray' ? 'rgba(148, 163, 184, 0.12)' : 'rgba(248, 113, 113, 0.12)',
+  color: color === 'green' ? 'var(--success)' : color === 'amber' ? 'var(--warning)' : color === 'gray' ? 'var(--text-tertiary)' : 'var(--error)',
+  border: `1px solid ${color === 'green' ? 'rgba(74, 222, 128, 0.25)' : color === 'amber' ? 'rgba(251, 191, 36, 0.25)' : color === 'gray' ? 'rgba(148, 163, 184, 0.25)' : 'rgba(248, 113, 113, 0.25)'}`,
 });
+
+const copyButtonStyles: React.CSSProperties = {
+  flexShrink: 0,
+  padding: '4px 12px',
+  fontSize: 12,
+  fontFamily: 'var(--font-header)',
+  color: 'var(--text-primary)',
+  backgroundColor: 'transparent',
+  border: '1px solid var(--border)',
+  borderRadius: 'var(--radius-sm)',
+  cursor: 'pointer',
+};
 
 const warningBannerStyles: React.CSSProperties = {
   padding: '10px 14px',
@@ -256,17 +270,22 @@ function LogPathSection(): React.JSX.Element {
     return <Loading label="log path" compact />;
   }
 
-  const badgeColor = status.valid ? 'green' : status.source === 'not-found' ? 'amber' : 'red';
+  const unsupported = status.source === 'unsupported-platform';
+  const badgeColor = status.valid ? 'green' : unsupported ? 'gray' : status.source === 'not-found' ? 'amber' : 'red';
   const badgeLabel = status.valid
     ? 'Connected'
-    : status.source === 'not-found'
-      ? 'Not Found'
-      : 'Invalid Path';
+    : unsupported
+      ? 'Not Supported'
+      : status.source === 'not-found'
+        ? 'Not Found'
+        : 'Invalid Path';
   const sourceLabel = status.source === 'auto-discovered'
     ? 'Auto-discovered (MSIX)'
     : status.source === 'settings-override'
       ? 'Settings override'
-      : 'No path found';
+      : unsupported
+        ? 'Not available on this platform'
+        : 'No path found';
 
   return (
     <div style={{ marginBottom: 20 }}>
@@ -282,7 +301,9 @@ function LogPathSection(): React.JSX.Element {
           <span style={pathValueStyles}>{status.path}</span>
         ) : (
           <span style={{ ...pathValueStyles, color: 'var(--text-tertiary)', fontStyle: 'italic' }}>
-            Claude Desktop not detected — install it or set a path override in settings.json
+            {unsupported
+              ? 'Claude Desktop integration is Windows-only. To track a log file manually, set a logFilePath override in settings.json and restart the app.'
+              : 'Claude Desktop not detected — install it or set a path override in settings.json'}
           </span>
         )}
         <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontFamily: '"JetBrains Mono", monospace' }}>{sourceLabel}</span>
@@ -299,13 +320,30 @@ function LogPathSection(): React.JSX.Element {
 
 function LaunchOnStartupSection(): React.JSX.Element {
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [platform, setPlatform] = useState<string | null>(null);
+  const [autostart, setAutostart] = useState<AutostartInfo | null>(null);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     window.api.settings.get()
       .then((s) => setEnabled(s.launchOnStartup))
       .catch((err: unknown) => setError(`Couldn't load setting: ${errMsg(err)}`));
+    window.api.app.getPlatform().then(setPlatform).catch(() => {});
+    // Informational only — if the check fails, the section just omits the hint
+    window.api.app.getAutostartInfo?.().then(setAutostart).catch(() => {});
   }, []);
+
+  const copyCommand = async () => {
+    if (!autostart?.command) return;
+    try {
+      await navigator.clipboard.writeText(autostart.command);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // the command stays selectable in the box below
+    }
+  };
 
   const handleToggle = async () => {
     const newValue = !enabled;
@@ -332,8 +370,62 @@ function LaunchOnStartupSection(): React.JSX.Element {
             onChange={handleToggle}
             style={{ accentColor: 'var(--purple-primary)' }}
           />
-          Launch Claude Usage Monitor when I sign in to Windows
+          Launch COG when I sign in
         </label>
+      )}
+      {platform === 'linux' && (
+        <p style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 6, fontFamily: '"Poppins", sans-serif' }}>
+          Sign-in launches start in the system tray instead of opening a
+          window, so a tray host must be running (on GNOME, an AppIndicator
+          extension) — the app can tell when its tray icon failed to load and
+          opens the window instead, but not when the desktop simply has
+          nowhere to show it. If a launch seems to vanish, open the app again
+          from the app menu: it brings the running window back. Applies to
+          the installed app, not dev builds.
+        </p>
+      )}
+      {/* CGUI-139: standalone compositors never run the autostart entry */}
+      {autostart?.likelyHonoured === false && (
+        <div style={warningBannerStyles}>
+          <div>
+            {autostart.desktop ? `Your desktop (${autostart.desktop})` : 'Your desktop'} doesn't
+            run autostart entries on its own, so this setting may not start COG at
+            sign-in. Add this command to your compositor's startup config instead
+            (e.g. <code style={{ fontFamily: 'var(--font-code)', whiteSpace: 'nowrap' }}>exec-once</code> in
+            Hyprland), or run a session manager that handles autostart, such as
+            uwsm or dex.
+          </div>
+          {autostart.command ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, minWidth: 0 }}>
+              <code
+                title={autostart.command}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  userSelect: 'all',
+                  fontFamily: 'var(--font-code)',
+                  fontSize: 12,
+                  color: 'var(--text-primary)',
+                  padding: '4px 8px',
+                  borderRadius: 'var(--radius-sm)',
+                  backgroundColor: 'rgba(15, 23, 42, 0.6)',
+                }}
+              >
+                {autostart.command}
+              </code>
+              <button type="button" onClick={copyCommand} style={copyButtonStyles}>
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          ) : (
+            <div style={{ marginTop: 6, fontSize: 12 }}>
+              The command appears here in the installed app (dev builds never autostart).
+            </div>
+          )}
+        </div>
       )}
       <SettingError message={error} />
     </div>
@@ -342,12 +434,14 @@ function LaunchOnStartupSection(): React.JSX.Element {
 
 function WindowBehaviorSection(): React.JSX.Element {
   const [minimizeToTray, setMinimizeToTray] = useState<boolean | null>(null);
+  const [platform, setPlatform] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     window.api.settings.get()
       .then((s) => setMinimizeToTray(s.minimizeToTrayOnClose))
       .catch((err: unknown) => setError(`Couldn't load setting: ${errMsg(err)}`));
+    window.api.app.getPlatform().then(setPlatform).catch(() => {});
   }, []);
 
   const handleToggle = async () => {
@@ -377,6 +471,15 @@ function WindowBehaviorSection(): React.JSX.Element {
           />
           Keep running in the system tray when I close the window
         </label>
+      )}
+      {platform === 'linux' && (
+        <p style={{ fontSize: 12, color: 'var(--text-tertiary)', marginTop: 6, fontFamily: '"Poppins", sans-serif' }}>
+          Needs a working system tray (on GNOME, an AppIndicator extension).
+          If the tray icon fails to load, closing the window quits the app
+          regardless of this setting — but the app can't detect a desktop with
+          no tray host at all, so leave this off unless you can see the icon.
+          If a window ever goes missing, launching the app again brings it back.
+        </p>
       )}
       <SettingError message={error} />
     </div>
@@ -550,6 +653,9 @@ function DataMigrationSection(): React.JSX.Element {
     try {
       const result = await window.api.data.importAll();
       if (result.success && result.summary) {
+        // An import can flip hasHistoricalData, so the availability model
+        // has to be re-derived (CGUI-81)
+        invalidateCoworkAvailability();
         const s = result.summary;
         const from = s.sourceHostname ? ` from ${s.sourceHostname}` : '';
         showStatus(
@@ -932,6 +1038,13 @@ function DashboardTab({ onHandleChange }: { onHandleChange?: (h: DashboardTabHan
   const { config: contextConfig, refreshConfig } = useDashboardConfig();
   const [localConfig, setLocalConfig] = useState<DashboardConfig | null>(null);
   const [dirty, setDirty] = useState(false);
+  // The Cowork row stays in the list but disabled when unavailable (CGUI-82):
+  // hiding it would still round-trip fine (the entry never leaves the config),
+  // but a row that exists in dashboard.json yet not in the UI reads as data
+  // loss after importing a bundle from Windows. Disabled-with-annotation says
+  // why instead.
+  const availability = useCoworkAvailability();
+  const coworkUnavailable = availability !== null && !availability.available;
 
   useEffect(() => {
     if (contextConfig && !localConfig) {
@@ -1073,16 +1186,26 @@ function DashboardTab({ onHandleChange }: { onHandleChange?: (h: DashboardTabHan
       <p style={sectionSubtextStyles}>Drag to reorder. Toggle visibility. Set the landing view.</p>
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleViewDragEnd}>
         <SortableContext items={localConfig.views.map(v => v.id)} strategy={verticalListSortingStrategy}>
-          {localConfig.views.map(v => (
+          {localConfig.views.map(v => {
+            const rowDisabled = coworkUnavailable && v.id === 'cowork';
+            return (
             <SortableItem key={v.id} id={v.id} label={VIEW_LABELS[v.id] ?? v.id}>
-              <span style={{ flex: 1 }}>{VIEW_LABELS[v.id] ?? v.id}</span>
+              <span style={{ flex: 1, opacity: rowDisabled ? 0.5 : 1 }}>
+                {VIEW_LABELS[v.id] ?? v.id}
+                {rowDisabled && (
+                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)', marginLeft: 8 }}>
+                    not available on this platform
+                  </span>
+                )}
+              </span>
               <button
                 type="button"
                 role="switch"
                 aria-checked={v.visible}
                 aria-label={`Show ${VIEW_LABELS[v.id] ?? v.id} in sidebar`}
-                title={v.defaultLanding && v.visible ? 'Cannot hide the landing view' : (v.visible ? 'Visible' : 'Hidden')}
-                style={{ ...toggleStyles(v.visible), border: 'none', padding: 0 }}
+                title={rowDisabled ? 'Not available on this platform' : v.defaultLanding && v.visible ? 'Cannot hide the landing view' : (v.visible ? 'Visible' : 'Hidden')}
+                style={{ ...toggleStyles(v.visible), border: 'none', padding: 0, opacity: rowDisabled ? 0.5 : 1 }}
+                disabled={rowDisabled}
                 onClick={() => toggleViewVisibility(v.id)}
               >
                 <span style={toggleKnobStyles(v.visible)} />
@@ -1092,12 +1215,14 @@ function DashboardTab({ onHandleChange }: { onHandleChange?: (h: DashboardTabHan
                 role="radio"
                 aria-checked={v.defaultLanding}
                 aria-label={`Set ${VIEW_LABELS[v.id] ?? v.id} as landing view`}
-                title="Landing view"
-                style={{ ...radioStyles(v.defaultLanding), padding: 0 }}
+                title={rowDisabled ? 'Not available on this platform' : 'Landing view'}
+                style={{ ...radioStyles(v.defaultLanding), padding: 0, opacity: rowDisabled ? 0.5 : 1 }}
+                disabled={rowDisabled}
                 onClick={() => setLandingView(v.id)}
               />
             </SortableItem>
-          ))}
+            );
+          })}
         </SortableContext>
       </DndContext>
 
@@ -1105,22 +1230,33 @@ function DashboardTab({ onHandleChange }: { onHandleChange?: (h: DashboardTabHan
       <p style={sectionSubtextStyles}>Drag to reorder. Toggle visibility.</p>
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleWidgetDragEnd}>
         <SortableContext items={localConfig.trendsWidgets.map(w => w.id)} strategy={verticalListSortingStrategy}>
-          {localConfig.trendsWidgets.map(w => (
+          {localConfig.trendsWidgets.map(w => {
+            const rowDisabled = coworkUnavailable && COWORK_ONLY_WIDGETS.has(w.id);
+            return (
             <SortableItem key={w.id} id={w.id} label={WIDGET_LABELS[w.id] ?? w.id}>
-              <span style={{ flex: 1 }}>{WIDGET_LABELS[w.id] ?? w.id}</span>
+              <span style={{ flex: 1, opacity: rowDisabled ? 0.5 : 1 }}>
+                {WIDGET_LABELS[w.id] ?? w.id}
+                {rowDisabled && (
+                  <span style={{ fontSize: 11, color: 'var(--text-tertiary)', marginLeft: 8 }}>
+                    not available on this platform
+                  </span>
+                )}
+              </span>
               <button
                 type="button"
                 role="switch"
                 aria-checked={w.visible}
                 aria-label={`Show ${WIDGET_LABELS[w.id] ?? w.id} widget`}
-                title={w.visible ? 'Visible' : 'Hidden'}
-                style={{ ...toggleStyles(w.visible), border: 'none', padding: 0 }}
+                title={rowDisabled ? 'Not available on this platform' : w.visible ? 'Visible' : 'Hidden'}
+                style={{ ...toggleStyles(w.visible), border: 'none', padding: 0, opacity: rowDisabled ? 0.5 : 1 }}
+                disabled={rowDisabled}
                 onClick={() => toggleWidgetVisibility(w.id)}
               >
                 <span style={toggleKnobStyles(w.visible)} />
               </button>
             </SortableItem>
-          ))}
+            );
+          })}
         </SortableContext>
       </DndContext>
 

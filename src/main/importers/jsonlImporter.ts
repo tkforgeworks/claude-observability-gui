@@ -12,7 +12,8 @@ import os from 'os';
 import readline from 'readline';
 import type Database from 'better-sqlite3';
 import type { ImportSummary } from '../../shared/ipc-types';
-import { calculateCost } from './costCalculator';
+import { calculateRequestCost, TokenCounts } from './costCalculator';
+import { getPricing, ModelPricing } from '../config/pricing';
 import { loadSettings } from '../config/configStore';
 
 /**
@@ -56,16 +57,126 @@ export interface AggregatedSession {
   cacheCreationTokens: number;
   cacheReadTokens: number;
   cacheCreation1hTokens: number;
+  /**
+   * Sum of per-request costs, each at the model named in its own record
+   * (CGUI-143/144), or null when any request's model is unpriced or the
+   * session has no real model. Never derived from the token totals: a
+   * prompt-length-tiered model can only be priced request by request, and a
+   * session's subagents can run on other models.
+   */
+  costUsd: number | null;
+  /** First request model with no pricing entry, or null (CGUI-144). */
+  unpricedModel: string | null;
   startedAt: string | null;
   endedAt: string | null;
+  hours: SessionHourBucket[];
+}
+
+/**
+ * Hour-granular token aggregate within a session (CGUI-87). hourStart is the
+ * request timestamp floored to the UTC hour, so window/day-bucketed queries
+ * can attribute usage to when it actually happened instead of dumping a
+ * session's lifetime totals on one bucket.
+ */
+export interface SessionHourBucket {
+  hourStart: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheCreationTokens: number;
+  cacheReadTokens: number;
+  cacheCreation1hTokens: number;
+  /** Sum of the bucket's per-request costs; null exactly when the session's is. */
+  costUsd: number | null;
 }
 
 /**
  * Discovered JSONL files grouped by session ID.
  */
-interface SessionFiles {
+export interface SessionFiles {
   mainFile: string;
   subagentFiles: string[];
+}
+
+/**
+ * Recursively discovers JSONL files and groups them by session ID.
+ *
+ * Every JSONL at any depth under {sessionId}/subagents/ belongs to that
+ * session — both the flat agent-*.jsonl layout and the workflow layout at
+ * subagents/workflows/wf_<id>/agent-*.jsonl (CGUI-138). Nothing under a
+ * subagents/ directory is ever a session of its own.
+ */
+export function discoverSessionFiles(projectsDir: string): Map<string, SessionFiles> {
+  const sessions = new Map<string, SessionFiles>();
+
+  const scanDir = (dir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+
+      if (entry.isDirectory()) {
+        // Collected by the parent session below — never scanned for sessions
+        if (entry.name === 'subagents') continue;
+
+        const subFiles = findJsonlFilesRecursive(path.join(fullPath, 'subagents'));
+        if (subFiles.length > 0) {
+          const sessionId = entry.name;
+          const existing = sessions.get(sessionId);
+          if (existing) {
+            existing.subagentFiles.push(...subFiles);
+          } else {
+            // Subagent dir exists but we haven't found the main file yet —
+            // it will be added when we encounter the .jsonl in the parent dir
+            sessions.set(sessionId, { mainFile: '', subagentFiles: subFiles });
+          }
+        }
+        scanDir(fullPath);
+      } else if (entry.name.endsWith('.jsonl')) {
+        const sessionId = entry.name.replace('.jsonl', '');
+        const existing = sessions.get(sessionId);
+        if (existing) {
+          existing.mainFile = fullPath;
+        } else {
+          sessions.set(sessionId, { mainFile: fullPath, subagentFiles: [] });
+        }
+      }
+    }
+  };
+
+  scanDir(projectsDir);
+
+  // Remove entries that have no main file (orphaned subagent dirs)
+  for (const [id, files] of sessions) {
+    if (!files.mainFile) {
+      sessions.delete(id);
+    }
+  }
+
+  return sessions;
+}
+
+function findJsonlFilesRecursive(dir: string): string[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const files: string[] = [];
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...findJsonlFilesRecursive(fullPath));
+    } else if (entry.name.endsWith('.jsonl')) {
+      files.push(fullPath);
+    }
+  }
+  return files;
 }
 
 export class JsonlImporter {
@@ -103,15 +214,16 @@ export class JsonlImporter {
     }
 
     // Discover all JSONL files grouped by session
-    const sessionGroups = this.discoverFiles(projectsDir);
+    const sessionGroups = discoverSessionFiles(projectsDir);
+    this.removeSubagentSessions(sessionGroups);
     console.log(`[jsonlImporter] Session scan starting - ${new Date(Date.now())}`);
     console.log(`[jsonlImporter] Found ${sessionGroups.size} session(s) to process`);
 
     const upsert = this.db.prepare(`
       INSERT INTO code_sessions (session_id, project_path, model, slug, input_tokens, output_tokens,
-        cache_creation_tokens, cache_read_tokens, cost_usd, started_at, ended_at)
+        cache_creation_tokens, cache_read_tokens, cost_usd, unpriced_model, started_at, ended_at)
       VALUES (@sessionId, @projectPath, @model, @slug, @inputTokens, @outputTokens,
-        @cacheCreationTokens, @cacheReadTokens, @costUsd, @startedAt, @endedAt)
+        @cacheCreationTokens, @cacheReadTokens, @costUsd, @unpricedModel, @startedAt, @endedAt)
       ON CONFLICT(session_id) DO UPDATE SET
         project_path = excluded.project_path,
         model = excluded.model,
@@ -121,6 +233,7 @@ export class JsonlImporter {
         cache_creation_tokens = excluded.cache_creation_tokens,
         cache_read_tokens = excluded.cache_read_tokens,
         cost_usd = excluded.cost_usd,
+        unpriced_model = excluded.unpriced_model,
         started_at = excluded.started_at,
         ended_at = excluded.ended_at,
         synced_to_influx = 0
@@ -129,6 +242,27 @@ export class JsonlImporter {
     const checkExists = this.db.prepare<[string], { id: number; input_tokens: number | null; output_tokens: number | null }>(
       `SELECT id, input_tokens, output_tokens FROM code_sessions WHERE session_id = ?`
     );
+
+    // Hourly usage buckets (CGUI-87): replaced wholesale per session on every
+    // upsert, so a rescan repopulates them from the JSONL ground truth.
+    const deleteHours = this.db.prepare<[string], void>(
+      `DELETE FROM code_session_hours WHERE session_id = ?`
+    );
+    const insertHour = this.db.prepare(`
+      INSERT INTO code_session_hours (session_id, hour_start, input_tokens, output_tokens,
+        cache_creation_tokens, cache_read_tokens, cost_usd)
+      VALUES (@sessionId, @hourStart, @inputTokens, @outputTokens,
+        @cacheCreationTokens, @cacheReadTokens, @costUsd)
+    `);
+
+    const writeSession = this.db.transaction((
+      sessionParams: Record<string, unknown>,
+      hourParams: Record<string, unknown>[]
+    ) => {
+      upsert.run(sessionParams);
+      deleteHours.run(sessionParams.sessionId as string);
+      for (const h of hourParams) insertHour.run(h);
+    });
 
     for (const [sessionId, files] of sessionGroups) {
       try {
@@ -153,23 +287,25 @@ export class JsonlImporter {
           continue;
         }
 
-        // Compute cost
-        let costUsd: number | null = null;
-        if (session.model) {
-          const costResult = calculateCost(session.model, {
-            inputTokens: session.inputTokens,
-            outputTokens: session.outputTokens,
-            cacheCreationTokens: session.cacheCreationTokens,
-            cacheReadTokens: session.cacheReadTokens,
-            cacheCreation1hTokens: session.cacheCreation1hTokens,
-          });
-          costUsd = costResult.modelRecognised ? costResult.costUsd : null;
-        }
+        // Costs were priced per request during aggregation (CGUI-143), so
+        // session and hour costs both come from the same per-request sums
+        const costUsd = session.costUsd;
+        const hourRows = session.hours.map(h => {
+          return {
+            sessionId: session.sessionId,
+            hourStart: h.hourStart,
+            inputTokens: h.inputTokens,
+            outputTokens: h.outputTokens,
+            cacheCreationTokens: h.cacheCreationTokens,
+            cacheReadTokens: h.cacheReadTokens,
+            costUsd: h.costUsd,
+          };
+        });
 
         // Check if already exists for counting new vs updated
         const existing = checkExists.get(sessionId);
 
-        upsert.run({
+        writeSession({
           sessionId: session.sessionId,
           projectPath: session.projectPath,
           model: session.model,
@@ -179,9 +315,10 @@ export class JsonlImporter {
           cacheCreationTokens: session.cacheCreationTokens,
           cacheReadTokens: session.cacheReadTokens,
           costUsd,
+          unpricedModel: session.unpricedModel,
           startedAt: session.startedAt,
           endedAt: session.endedAt,
-        });
+        }, hourRows);
 
         if (existing) {
           if (existing.input_tokens !== session.inputTokens || existing.output_tokens !== session.outputTokens) {
@@ -216,75 +353,33 @@ export class JsonlImporter {
   }
 
   /**
-   * Recursively discovers JSONL files and groups them by session ID.
-   * Subagent files at {sessionId}/subagents/agent-*.jsonl are grouped
-   * under their parent session.
+   * Deletes rows that earlier scans imported from subagent transcripts as
+   * sessions of their own — workflow agents at subagents/workflows/wf_<id>/
+   * weren't recognised as subagents before CGUI-138. The importer only
+   * upserts, so a rescan alone would leave them behind. Only IDs whose parent
+   * session was discovered are removed: that parent is re-aggregated in the
+   * same scan, so their usage moves to it rather than disappearing.
    */
-  private discoverFiles(projectsDir: string): Map<string, SessionFiles> {
-    const sessions = new Map<string, SessionFiles>();
-
-    const scanDir = (dir: string): void => {
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-
-      for (const entry of entries) {
-        const fullPath = path.join(dir, entry.name);
-
-        if (entry.isDirectory()) {
-          // Check for subagents directory
-          const subagentsDir = path.join(fullPath, 'subagents');
-          if (fs.existsSync(subagentsDir)) {
-            const sessionId = entry.name;
-            const existing = sessions.get(sessionId);
-            const subFiles = this.findJsonlFiles(subagentsDir);
-            if (existing) {
-              existing.subagentFiles.push(...subFiles);
-            } else if (subFiles.length > 0) {
-              // Subagent dir exists but we haven't found the main file yet —
-              // it will be added when we encounter the .jsonl in the parent dir
-              sessions.set(sessionId, { mainFile: '', subagentFiles: subFiles });
-            }
-          }
-          scanDir(fullPath);
-        } else if (entry.name.endsWith('.jsonl')) {
-          const sessionId = entry.name.replace('.jsonl', '');
-          // Skip files in subagents directories (handled above)
-          if (path.basename(path.dirname(fullPath)) === 'subagents') {
-            continue;
-          }
-          const existing = sessions.get(sessionId);
-          if (existing) {
-            existing.mainFile = fullPath;
-          } else {
-            sessions.set(sessionId, { mainFile: fullPath, subagentFiles: [] });
-          }
-        }
-      }
-    };
-
-    scanDir(projectsDir);
-
-    // Remove entries that have no main file (orphaned subagent dirs)
-    for (const [id, files] of sessions) {
-      if (!files.mainFile) {
-        sessions.delete(id);
-      }
+  private removeSubagentSessions(sessionGroups: Map<string, SessionFiles>): void {
+    const ids: string[] = [];
+    for (const files of sessionGroups.values()) {
+      for (const f of files.subagentFiles) ids.push(path.basename(f, '.jsonl'));
     }
+    if (ids.length === 0) return;
 
-    return sessions;
-  }
-
-  private findJsonlFiles(dir: string): string[] {
-    try {
-      return fs.readdirSync(dir)
-        .filter(f => f.endsWith('.jsonl'))
-        .map(f => path.join(dir, f));
-    } catch {
-      return [];
+    const deleteSession = this.db.prepare<[string]>(`DELETE FROM code_sessions WHERE session_id = ?`);
+    const deleteHours = this.db.prepare<[string]>(`DELETE FROM code_session_hours WHERE session_id = ?`);
+    const removed = this.db.transaction(() => {
+      let n = 0;
+      for (const id of ids) {
+        if (sessionGroups.has(id)) continue;
+        deleteHours.run(id);
+        n += deleteSession.run(id).changes;
+      }
+      return n;
+    })();
+    if (removed > 0) {
+      console.log(`[jsonlImporter] Removed ${removed} subagent transcript(s) previously imported as sessions`);
     }
   }
 
@@ -369,22 +464,6 @@ export class JsonlImporter {
       r => r.message?.stop_reason && r.message?.usage
     );
 
-    // Sum tokens
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheCreationTokens = 0;
-    let cacheReadTokens = 0;
-    let cacheCreation1hTokens = 0;
-
-    for (const rec of finalChunks) {
-      const u = rec.message!.usage!;
-      inputTokens += u.input_tokens ?? 0;
-      outputTokens += u.output_tokens ?? 0;
-      cacheCreationTokens += u.cache_creation_input_tokens ?? 0;
-      cacheReadTokens += u.cache_read_input_tokens ?? 0;
-      cacheCreation1hTokens += u.cache_creation?.ephemeral_1h_input_tokens ?? 0;
-    }
-
     // Model from first assistant record with a real model field.
     // Claude Code injects locally-generated error records (e.g. a 401 before
     // /login) with model '<synthetic>' — never a session's actual model, so
@@ -395,6 +474,55 @@ export class JsonlImporter {
         model = rec.message.model;
         break;
       }
+    }
+
+    // Each request is priced on its own, at the model in its own record
+    // (CGUI-143/144): a prompt-length-tiered model (Haiku 5.5) picks its tier
+    // per request, and subagents often run on a different model than the
+    // session's first one. A request with no real model (absent or
+    // '<synthetic>') is priced at the session's model. If any request's model
+    // is unpriced, the whole session is left unpriced (never a silent partial
+    // total — CGUI-137) and that model is recorded for the banner, with one
+    // warning per model per session.
+    const pricingByModel = new Map<string, ModelPricing | null>();
+    let unpricedModel: string | null = null;
+    const requestPricing = (rec: JsonlRecord): ModelPricing | null => {
+      const own = rec.message?.model;
+      const reqModel = own && own !== '<synthetic>' ? own : model;
+      if (!reqModel) return null;
+      if (!pricingByModel.has(reqModel)) {
+        const p = getPricing(reqModel);
+        if (!p) {
+          console.warn(`[costCalculator] Unrecognised model: ${reqModel}`);
+          unpricedModel ??= reqModel;
+        }
+        pricingByModel.set(reqModel, p);
+      }
+      return pricingByModel.get(reqModel) ?? null;
+    };
+    const chunkPricing = new Map(finalChunks.map(rec => [rec, requestPricing(rec)]));
+    const priced = model !== null && unpricedModel === null;
+    const requestCost = (rec: JsonlRecord, t: TokenCounts): number => {
+      const p = chunkPricing.get(rec);
+      return priced && p ? calculateRequestCost(p, t) : 0;
+    };
+
+    // Sum tokens
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheCreationTokens = 0;
+    let cacheReadTokens = 0;
+    let cacheCreation1hTokens = 0;
+    let costUsd = 0;
+
+    for (const rec of finalChunks) {
+      const t = requestTokens(rec);
+      inputTokens += t.inputTokens;
+      outputTokens += t.outputTokens;
+      cacheCreationTokens += t.cacheCreationTokens;
+      cacheReadTokens += t.cacheReadTokens;
+      cacheCreation1hTokens += t.cacheCreation1hTokens ?? 0;
+      costUsd += requestCost(rec, t);
     }
 
     // Project path from cwd (most common value)
@@ -436,6 +564,41 @@ export class JsonlImporter {
       return null;
     }
 
+    // Hourly buckets (CGUI-87): same final chunks, grouped by request
+    // timestamp floored to the UTC hour. A chunk without its own timestamp
+    // falls back to the session start so bucket totals still sum to the
+    // session totals.
+    const hourMap = new Map<string, SessionHourBucket>();
+    for (const rec of finalChunks) {
+      const ts = rec.timestamp ?? startedAt;
+      if (!ts) continue;
+      const d = new Date(ts);
+      if (isNaN(d.getTime())) continue;
+      d.setUTCMinutes(0, 0, 0);
+      const hourStart = d.toISOString();
+      let bucket = hourMap.get(hourStart);
+      if (!bucket) {
+        bucket = {
+          hourStart,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheCreationTokens: 0,
+          cacheReadTokens: 0,
+          cacheCreation1hTokens: 0,
+          costUsd: priced ? 0 : null,
+        };
+        hourMap.set(hourStart, bucket);
+      }
+      const t = requestTokens(rec);
+      bucket.inputTokens += t.inputTokens;
+      bucket.outputTokens += t.outputTokens;
+      bucket.cacheCreationTokens += t.cacheCreationTokens;
+      bucket.cacheReadTokens += t.cacheReadTokens;
+      bucket.cacheCreation1hTokens += t.cacheCreation1hTokens ?? 0;
+      if (bucket.costUsd !== null) bucket.costUsd += requestCost(rec, t);
+    }
+    const hours = [...hourMap.values()].sort((a, b) => (a.hourStart < b.hourStart ? -1 : 1));
+
     return {
       sessionId,
       projectPath,
@@ -446,8 +609,23 @@ export class JsonlImporter {
       cacheCreationTokens,
       cacheReadTokens,
       cacheCreation1hTokens,
+      costUsd: priced ? costUsd : null,
+      unpricedModel,
       startedAt,
       endedAt,
+      hours,
     };
   }
+}
+
+/** One final chunk's usage as TokenCounts (missing fields count as 0). */
+function requestTokens(rec: JsonlRecord): TokenCounts {
+  const u = rec.message!.usage!;
+  return {
+    inputTokens: u.input_tokens ?? 0,
+    outputTokens: u.output_tokens ?? 0,
+    cacheCreationTokens: u.cache_creation_input_tokens ?? 0,
+    cacheReadTokens: u.cache_read_input_tokens ?? 0,
+    cacheCreation1hTokens: u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
+  };
 }

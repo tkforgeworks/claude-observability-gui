@@ -38,8 +38,10 @@ import {
   queryUsagePatterns,
   queryProjectAggregates,
   queryTableCounts,
+  clearAllData,
   queryDatabaseStats,
   recalculateAllCosts,
+  queryUnpricedModels,
   queryUnsyncedCounts,
   queryChatConversationCounts,
   queryChatStats,
@@ -63,7 +65,8 @@ import {
 import { getDatabasePath } from '../db/database';
 import { exportAllData, importAllData } from '../services/dataExportImport';
 import { getLogPathStatus } from '../services/logPathDiscovery';
-import { applyLaunchOnStartup } from '../services/launchOnStartup';
+import { getCoworkAvailability, invalidateCoworkOverrideCache } from '../services/coworkAvailability';
+import { applyLaunchOnStartup, getAutostartInfo } from '../services/launchOnStartup';
 import { ChatExportImporter } from '../importers/chatExportImporter';
 import fs from 'fs';
 import path from 'path';
@@ -79,15 +82,12 @@ export function registerIpcHandlers(db: Database.Database): void {
   // -------------------------------------------------------------------------
 
   ipcMain.handle('dev:clearDatabase', () => {
-    // Delete children before parents to respect FK constraints
-    const tables = ['cowork_turns', 'app_focus_events', 'cowork_sessions', 'code_sessions', 'app_sessions', 'chat_conversations', 'chat_projects', 'chat_memories'];
-    const clear = db.transaction(() => {
-      for (const table of tables) {
-        db.exec(`DELETE FROM ${table}`);
-      }
-    });
-    clear();
-    console.log('[ipc] dev:clearDatabase — all data tables cleared');
+    // Tables are discovered from the schema (CGUI-111) — the previous
+    // hand-written list predated usage_snapshots and code_session_hours, so
+    // a "cleared" database kept every snapshot and a full set of orphaned
+    // hourly rows, which the Data tab's discovered counts then displayed.
+    const tables = clearAllData(db);
+    console.log(`[ipc] dev:clearDatabase — cleared ${tables.length} tables: ${tables.join(', ')}`);
   });
 
   // -------------------------------------------------------------------------
@@ -109,6 +109,10 @@ export function registerIpcHandlers(db: Database.Database): void {
       return queryCodeSessionsByProject(db, project, range);
     }
   );
+
+  ipcMain.handle('codeSessions:getUnpricedModels', () => {
+    return queryUnpricedModels(db);
+  });
 
   ipcMain.handle('codeSessions:getCleanupWarning', (): CleanupWarning => {
     try {
@@ -158,6 +162,12 @@ export function registerIpcHandlers(db: Database.Database): void {
     return electronApp.getVersion();
   });
 
+  ipcMain.handle('app:getPlatform', (): NodeJS.Platform => {
+    return process.platform;
+  });
+
+  ipcMain.handle('app:getAutostartInfo', () => getAutostartInfo());
+
   ipcMain.handle('app:isPackaged', (): boolean => {
     const { app: electronApp } = require('electron');
     return electronApp.isPackaged;
@@ -183,6 +193,14 @@ export function registerIpcHandlers(db: Database.Database): void {
 
   ipcMain.handle('logPath:getStatus', (): LogPathStatus => {
     return getLogPathStatus();
+  });
+
+  // -------------------------------------------------------------------------
+  // cowork channels
+  // -------------------------------------------------------------------------
+
+  ipcMain.handle('cowork:getAvailability', () => {
+    return getCoworkAvailability(db);
   });
 
   // -------------------------------------------------------------------------
@@ -226,7 +244,7 @@ export function registerIpcHandlers(db: Database.Database): void {
     const now = new Date().toISOString().slice(0, 10);
     const result = await dialog.showSaveDialog({
       title: 'Export All Data',
-      defaultPath: `claude-usage-monitor-export-${now}.zip`,
+      defaultPath: `cog-export-${now}.zip`,
       filters: [{ name: 'Export Bundle', extensions: ['zip'] }],
     });
     if (result.canceled || !result.filePath) {
@@ -274,6 +292,9 @@ export function registerIpcHandlers(db: Database.Database): void {
     const merged = updateSettings(partial);
     if (Object.prototype.hasOwnProperty.call(partial, 'launchOnStartup')) {
       applyLaunchOnStartup(merged.launchOnStartup);
+    }
+    if (Object.prototype.hasOwnProperty.call(partial, 'logFilePath')) {
+      invalidateCoworkOverrideCache();
     }
     return merged;
   });
@@ -473,10 +494,13 @@ export function unregisterIpcHandlers(): void {
   const channels = [
     'dev:clearDatabase',
     'app:getVersion',
+    'app:getPlatform',
     'app:isPackaged',
+    'app:getAutostartInfo',
     'configPaths:get',
     'configPaths:openFolder',
     'logPath:getStatus',
+    'cowork:getAvailability',
     'data:getTableCounts',
     'data:getStats',
     'data:backup',
@@ -487,6 +511,7 @@ export function unregisterIpcHandlers(): void {
     'codeSessions:getByDateRange',
     'codeSessions:getByProject',
     'codeSessions:getCleanupWarning',
+    'codeSessions:getUnpricedModels',
     'coworkSessions:getSummaryToday',
     'coworkSessions:getTimeline',
     'coworkSessions:getAll',
