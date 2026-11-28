@@ -33,7 +33,7 @@ That's it. Claude Code session data is picked up from `~/.claude/projects/` with
 
 ### Today Dashboard
 
-A rolling 24-hour summary showing session counts, cowork turns, code cost, and active time. Includes a session timeline visualizing when you were active throughout the day. Auto-refreshes as new data arrives.
+A rolling 24-hour summary showing session counts, code cost, and (on Windows, where Cowork is tracked) cowork turns and active time. Includes a session timeline visualizing when you were active throughout the day. Auto-refreshes as new data arrives.
 
 ### Claude Code Sessions
 
@@ -43,6 +43,9 @@ Every Claude Code session parsed from the JSONL files in `~/.claude/projects/`. 
 - Cost-by-project horizontal bar chart and model distribution donut chart
 - Date range filter (7d / 30d / 90d / All)
 - A warning banner if your `cleanupPeriodDays` setting is 30 days or fewer (meaning old JSONL files are being deleted)
+- A warning banner naming any model the pricing table doesn't know yet, since those sessions can't be costed
+
+Subagent transcripts (including Claude Code workflow runs) are counted as part of the session that launched them, not as separate sessions. Each request is priced at the model it actually ran on, so a session whose subagents use a cheaper model is costed correctly.
 
 Data is scanned on startup and every 5 minutes. You'll see a live scan indicator in the view when an import is running.
 
@@ -85,7 +88,7 @@ Seven analytics widgets with a shared time-range selector (7d / 30d / 90d / 1y):
 | **Usage Patterns** | 8-stat summary card grid + 24-hour activity heatbar |
 | **Cost Velocity** | Daily cost bar chart with 7-day moving average line |
 | **Cache Efficiency** | Per-project cache reuse ratios with expandable token breakdown |
-| **Turn Duration** | Daily average Cowork turn duration with trend line |
+| **Turn Duration** | Daily average Cowork turn duration with trend line (Windows, or wherever Cowork data has been imported) |
 | **Session Density** | Sessions per active hour, showing how packed your working sessions are |
 | **Project Activity Timeline** | Gantt-style swimlane showing when each project was active |
 | **Model Migration** | Stacked area chart tracking which models you use over time |
@@ -103,7 +106,7 @@ These files expire roughly 60 seconds after Claude Code refreshes them, and only
 ### Heatmap
 
 A GitHub-style activity heatmap showing your Claude usage intensity over time. Three layers:
-- Cowork session count
+- Cowork session count (Windows, or wherever Cowork data has been imported)
 - Input + output tokens
 - Cache read + write tokens
 
@@ -170,7 +173,8 @@ macOS builds are not currently produced. If you want one, open an issue and let 
 - **Cowork tracking requires Claude Desktop (Windows only).** The LogWatcher tails Claude Desktop's `main.log`, and Claude Desktop has no Linux build — on Linux the app marks the integration "Not Supported" in Settings rather than watching for a log that can't exist. If you don't use Claude Desktop, the Cowork-related views will be empty. Claude Code sessions are tracked independently on every platform.
 - **Chat import is manual.** There's no API to pull claude.ai history automatically. You need to request a data export from claude.ai, download the ZIP, and import it each time you want updated chat data.
 - **No remote sync.** The Remote Sync feature (push data to InfluxDB) is stubbed but not yet implemented. All data is local only.
-- **Cost accuracy depends on the pricing table.** The built-in pricing covers Fable 5, Opus 5, Opus 4.8/4.7/4.6, Sonnet 5, Sonnet 4.6, and Haiku 4.5. If Anthropic changes pricing or you use a model not in the table, costs may be inaccurate — unknown models log a warning rather than silently costing $0.00. A cost recalculation button is available in Settings if the pricing table is updated in a new release.
+- **Cost accuracy depends on the pricing table.** The built-in pricing covers Fable 5.2/5.1/5, Mythos 5.2/5.1/5, Opus 5.5/5, Opus 4.8/4.7/4.6/4.5, Sonnet 5.5/5, Sonnet 4.6/4.5, and Haiku 5.5/4.5, including Haiku 5.5's higher rate for prompts over 100K tokens. Sessions on a model that isn't in the table show no cost rather than $0.00, are left out of cost totals, and are named in a warning banner. When a release adds the model, those sessions are repriced automatically on the next scan; nothing needs to be recalculated by hand.
+- **Fast mode is priced at standard rates.** Requests made in fast mode are billed at a premium, but COG currently prices them like any other request, so their cost is undercounted. This is planned for 2.0.1.
 - **Claude Desktop log format changes.** The LogWatcher parses specific patterns from `main.log`. If Anthropic changes the log format, Cowork tracking may break until a parser update is released. The app shows a health warning banner if it detects parsing issues.
 - **JSONL cleanup period.** Claude Code can be configured to delete old session files. If `cleanupPeriodDays` is set low, historical data is lost before the app can import it. A banner warns you if this is set to 30 days or fewer.
 
@@ -183,7 +187,8 @@ This is in active development and I'm looking for feedback. If you find a bug, h
 ### Prerequisites
 
 - Node.js 22+ (CI builds on 22)
-- Visual Studio Build Tools (for native module compilation on Windows)
+- Windows: Visual Studio Build Tools (for native module compilation)
+- Linux: a C/C++ toolchain and Python 3 (e.g. `build-essential` on Debian/Ubuntu) for the same step
 
 ### Setup
 
@@ -237,14 +242,14 @@ src/
 - **UI:** React 18, React Router, Recharts
 - **Database:** better-sqlite3 (WAL mode)
 - **Bundling:** webpack (renderer), tsc (main process)
-- **Packaging:** electron-builder (NSIS installer for Windows)
+- **Packaging:** electron-builder (NSIS installer for Windows, AppImage + deb for Linux)
 - **Testing:** Jest + ts-jest
 
 ## Releases
 
 Releases are cut by GitHub Actions from branch merges — no one pushes tags by hand, and the tag is created by CI at publish time.
 
-Each version gets a release branch (`vX.Y.Z/main`) cut from `main`. Release candidates are cut from that branch and publish as prereleases; promoting the RC to its stable version opens a PR into `main`, and merging it publishes the stable release. The installer appears under [Releases](../../releases) once the build finishes (~5-10 min).
+Each version gets a release branch (`vX.Y.Z/main`) cut from `main`. Release candidates are cut from that branch and publish as prereleases; promoting the RC to its stable version opens a PR into `main`, and merging it publishes the stable release. The Windows installer and Linux packages appear under [Releases](../../releases) once the build finishes (~5-10 min).
 
 ## License
 
