@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 COG (Claude Observability GUI) — an Electron desktop app for tracking Claude AI usage across Claude Code and Claude Desktop. Rebranded from "Claude Usage Monitor" at 2.0.0 (CGUI-54): slug `tkforgeworks-cog`, display name `COG`, appId `com.tkforgeworks.cog`. Built with Electron 41, React 18, TypeScript, and better-sqlite3.
 
+**Held dependencies:** Electron 41 and react-router 6.x are kept on purpose, with known advisories accepted, because COG app builds are planned to move to Flutter (no timeline decided). The decision, the accepted advisories, the reopen triggers and the `npm audit --omit=dev` Electron gap are in the org record, [`docs/cog-flutter-plan.md`](https://github.com/tkforgeworks/.github/blob/main/docs/cog-flutter-plan.md) (TKFW-94). Read it before triaging a dependency audit or upgrading either package.
+
 ## Commands
 
 Scripts live in `package.json`. After `npm install`, always run `npx electron-rebuild` to compile better-sqlite3 for the Electron version.
