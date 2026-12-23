@@ -4,6 +4,9 @@ describe('PRICING_TABLE', () => {
   it('should contain entries for all expected models', () => {
     expect(Object.keys(PRICING_TABLE)).toEqual(
       expect.arrayContaining([
+        // CGUI-158
+        'claude-opus-5-6',
+        'claude-sonnet-5-6',
         // CGUI-150
         'claude-fable-5-2',
         'claude-mythos-5-2',
@@ -73,6 +76,16 @@ describe('getPricing', () => {
         expect(pricing!.cacheReadPerMillion).toBeCloseTo(0.025 * pricing!.inputPerMillion, 6);
       }
     );
+
+    // CGUI-158: verified against the live pricing page on 2026-12-23.
+    it.each([
+      ['claude-opus-5-6', { inputPerMillion: 4, outputPerMillion: 20, cacheWritePerMillion: 5, cacheReadPerMillion: 0.2, cacheWrite1hPerMillion: 8 }],
+      ['claude-sonnet-5-6', { inputPerMillion: 2, outputPerMillion: 10, cacheWritePerMillion: 2.5, cacheReadPerMillion: 0.1, cacheWrite1hPerMillion: 4 }],
+    ])('should return pricing for %s with the 0.05x cache-read rate (CGUI-158)', (model, expected) => {
+      const pricing = getPricing(model);
+      expect(pricing).toEqual(expected);
+      expect(pricing!.cacheReadPerMillion).toBeCloseTo(0.05 * pricing!.inputPerMillion, 6);
+    });
 
     it('should return pricing for claude-fable-5-1 with the 0.025x cache-read rate', () => {
       const pricing = getPricing('claude-fable-5-1');
