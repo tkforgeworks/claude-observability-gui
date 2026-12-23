@@ -6,9 +6,9 @@
  * All rates are USD per million tokens.
  * Divide by 1,000,000 to get per-token rate for multiplication.
  *
- * Last updated: 2026-11-13 (CGUI-150: added claude-fable-5-2 and
- * claude-mythos-5-2; rates verified against
- * platform.claude.com/docs/en/about-claude/pricing on 2026-11-13)
+ * Last updated: 2026-12-23 (CGUI-158: added claude-opus-5-6 and
+ * claude-sonnet-5-6; rates verified against
+ * platform.claude.com/docs/en/about-claude/pricing on 2026-12-23)
  */
 
 export interface ModelRates {
@@ -101,6 +101,14 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheReadPerMillion: 1.0,
     cacheWrite1hPerMillion: 20.0, // 2× input price
   },
+  // Same rates as Opus 5.5, including the 0.05× cache-read rate (CGUI-158).
+  'claude-opus-5-6': {
+    inputPerMillion: 4.0,
+    outputPerMillion: 20.0,
+    cacheWritePerMillion: 5.0,
+    cacheReadPerMillion: 0.2,
+    cacheWrite1hPerMillion: 8.0, // 2× input price
+  },
   // Opus 5.5 launched below Opus 5 ($4/$20). Cache reads are 0.05× input
   // ($0.20) per the pricing page's footnote; cache writes are the standard
   // 1.25× / 2× (CGUI-137).
@@ -110,6 +118,14 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheWritePerMillion: 5.0,
     cacheReadPerMillion: 0.2,
     cacheWrite1hPerMillion: 8.0, // 2× input price
+  },
+  // Same rates as Sonnet 5.5, including the 0.05× cache-read rate (CGUI-158).
+  'claude-sonnet-5-6': {
+    inputPerMillion: 2.0,
+    outputPerMillion: 10.0,
+    cacheWritePerMillion: 2.5,
+    cacheReadPerMillion: 0.1,
+    cacheWrite1hPerMillion: 4.0, // 2× input price
   },
   // Same input/output as Sonnet 5, but cache reads are 0.05× input ($0.10),
   // half of Sonnet 5's (CGUI-143).
