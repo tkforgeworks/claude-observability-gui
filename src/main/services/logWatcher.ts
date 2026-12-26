@@ -20,16 +20,7 @@ import type { LogEvent, LogHealthStatus } from '../../shared/ipc-types';
 import { getLogPathStatus } from './logPathDiscovery';
 import { parseLogEvent, isStructuredLine } from './logLineParser';
 import { writeUnmatchedLine } from './unmatchedLogWriter';
-import {
-  insertAppLaunch,
-  closeAppSession,
-  closeAllOpenCoworkSessions,
-  upsertCoworkSession,
-  updateCoworkSessionCliId,
-  insertCoworkTurn,
-  completeCoworkTurn,
-  insertAppFocusEvent,
-} from '../db/queries';
+import { applyLogEvent } from './logEventStore';
 
 /** How often the health check runs (ms) */
 const HEALTH_CHECK_INTERVAL_MS = 60_000;
@@ -112,8 +103,8 @@ export class LogWatcher extends EventEmitter {
     }
 
     // Backfill: read entire file from the beginning to catch events that
-    // occurred while the monitor was closed (FR-1.10). DB-level dedup
-    // prevents duplicate rows on subsequent restarts. Done synchronously
+    // occurred while the monitor was closed (FR-1.10). No offset is persisted:
+    // applyLogEvent is safe to replay, so restarts re-read it all. Synchronous
     // so the offset is correct before chokidar starts.
     this.backfill(this.logFilePath);
 
@@ -121,6 +112,9 @@ export class LogWatcher extends EventEmitter {
     // receive change notifications for files inside MSIX package directories
     this.watcher = chokidar.watch(this.logFilePath, {
       persistent: true,
+      // The initial 'add' would look like a rotation and re-read the whole
+      // file straight after the backfill (CGUI-155).
+      ignoreInitial: true,
       usePolling: true,
       interval: 1000,
     });
@@ -174,7 +168,7 @@ export class LogWatcher extends EventEmitter {
         const event = parseLogEvent(line);
         if (event) {
           matched++;
-          if (this.handleEvent(event) === 'new') persisted++;
+          if (applyLogEvent(this.db, event) === 'new') persisted++;
           this.emit('event', event);
         }
       }
@@ -262,7 +256,7 @@ export class LogWatcher extends EventEmitter {
     if (event) {
       console.log(`[logWatcher:parsed] ${event.type} @ ${event.timestamp}`);
       this.lastParsedAt = new Date();
-      this.handleEvent(event);
+      applyLogEvent(this.db, event);
       this.emit('event', event);
       // Clear warning immediately when a parse succeeds
       if (!this.healthy) {
@@ -277,47 +271,6 @@ export class LogWatcher extends EventEmitter {
     if (isStructuredLine(line)) {
       writeUnmatchedLine(line);
     }
-  }
-
-  /**
-   * Persists a parsed event to SQLite. Returns 'new' if a row was written,
-   * 'deduped' if the row already existed, or 'skipped' for event types
-   * with no DB action (e.g. cowork_turn_completed).
-   */
-  private handleEvent(event: LogEvent): 'new' | 'deduped' | 'skipped' {
-    try {
-      switch (event.type) {
-        case 'app_launch':
-          return insertAppLaunch(this.db, event.timestamp) ? 'new' : 'deduped';
-        case 'app_quit':
-          closeAllOpenCoworkSessions(this.db, event.timestamp);
-          return closeAppSession(this.db, event.timestamp) ? 'new' : 'deduped';
-        case 'cowork_session_created':
-          return upsertCoworkSession(
-            this.db, event.sessionId!, event.timestamp,
-            event.data?.projectPath as string | undefined
-          ) ? 'new' : 'deduped';
-        case 'cowork_session_cli_mapped':
-          return updateCoworkSessionCliId(
-            this.db,
-            event.sessionId!,
-            event.data!.cliSessionId as string
-          ) ? 'new' : 'deduped';
-        case 'cowork_turn_started':
-          return insertCoworkTurn(this.db, event.sessionId!, event.timestamp) ? 'new' : 'deduped';
-        case 'cowork_turn_ended':
-          return completeCoworkTurn(this.db, event.sessionId!, event.timestamp) ? 'new' : 'deduped';
-        case 'app_focus':
-          return insertAppFocusEvent(
-            this.db, event.timestamp, event.data!.gapSinceLastMs as number
-          ) ? 'new' : 'deduped';
-        // cowork_turn_completed ([Result] Turn succeeded) is logged but
-        // we use turn_ended (running → idle) for timing since it fires after cleanup
-      }
-    } catch (err) {
-      console.error(`[logWatcher] Failed to persist ${event.type}:`, err);
-    }
-    return 'skipped';
   }
 
   /**
