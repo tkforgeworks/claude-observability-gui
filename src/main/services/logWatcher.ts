@@ -22,11 +22,13 @@ import { parseLogEvent, isStructuredLine } from './logLineParser';
 import { writeUnmatchedLine } from './unmatchedLogWriter';
 import { applyLogEvent } from './logEventStore';
 
-/** How often the health check runs (ms) */
-const HEALTH_CHECK_INTERVAL_MS = 60_000;
-
-/** Time without a successful parse before warning (ms) — 5 min for testing */
-const HEALTH_STALE_THRESHOLD_MS = 5 * 60_000;
+/**
+ * How long unreadable lines must keep arriving, with no structured line in
+ * between, before the log format counts as changed. Multi-line entries also
+ * lack the timestamp prefix, but they are written in one go; spread over
+ * minutes, they mean the prefix itself is gone.
+ */
+const UNREADABLE_THRESHOLD_MS = 2 * 60_000;
 
 /** Events emitted by LogWatcher */
 export interface LogWatcherEvents {
@@ -50,10 +52,8 @@ export class LogWatcher extends EventEmitter {
   private fileOffset: number = 0;
   private reading: boolean = false;
 
-  // Health check state
-  private healthCheckTimer: ReturnType<typeof setInterval> | null = null;
-  private lastParsedAt: Date | null = null;
-  private lastCheckedFileSize: number = 0;
+  // Log format health (CGUI-156)
+  private unreadableSince: number | null = null;
   private healthy: boolean = true;
 
   constructor(db: Database.Database) {
@@ -143,9 +143,6 @@ export class LogWatcher extends EventEmitter {
     this.isWatching = true;
     console.log(`[logWatcher] Connected — tailing ${this.logFilePath}`);
     this.emit('connected', this.logFilePath);
-
-    // Start periodic health check
-    this.healthCheckTimer = setInterval(() => this.runHealthCheck(), HEALTH_CHECK_INTERVAL_MS);
   }
 
   /**
@@ -173,10 +170,6 @@ export class LogWatcher extends EventEmitter {
         }
       }
 
-      if (matched > 0) {
-        this.lastParsedAt = new Date();
-      }
-      this.lastCheckedFileSize = stat.size;
       this.fileOffset = stat.size;
       console.log(`[logWatcher] Backfill complete: ${matched} events parsed, ${persisted} persisted to DB`);
     } catch (err) {
@@ -251,71 +244,47 @@ export class LogWatcher extends EventEmitter {
    * unmatched log if it's a structured line that didn't match.
    */
   private processLine(line: string): void {
+    const structured = isStructuredLine(line);
+    this.updateHealth(structured);
+
     const event = parseLogEvent(line);
 
     if (event) {
       console.log(`[logWatcher:parsed] ${event.type} @ ${event.timestamp}`);
-      this.lastParsedAt = new Date();
       applyLogEvent(this.db, event);
       this.emit('event', event);
-      // Clear warning immediately when a parse succeeds
-      if (!this.healthy) {
-        this.healthy = true;
-        this.emitHealthStatus();
-      }
       return;
     }
 
     // Only log structured lines (with timestamp prefix) to unmatched file.
     // Multi-line continuations (JSON bodies etc.) are silently dropped.
-    if (isStructuredLine(line)) {
+    if (structured) {
       writeUnmatchedLine(line);
     }
   }
 
   /**
-   * Checks whether the log file has grown since the last check without
-   * any successful event parses within the stale threshold window.
-   * Emits a healthStatus event when the state changes.
+   * Tracks whether the log can still be read, from each newly tailed line.
+   * Any structured line proves it can, whether or not it is an event COG
+   * tracks: an idle Desktop still writes a heartbeat about every minute.
+   * Emits healthStatus when the state changes.
    */
-  private runHealthCheck(): void {
-    if (!this.logFilePath) return;
-
-    let currentSize: number;
-    try {
-      currentSize = fs.statSync(this.logFilePath).size;
-    } catch {
-      return; // File may be temporarily unavailable during rotation
+  private updateHealth(structured: boolean): void {
+    if (structured) {
+      this.unreadableSince = null;
+      this.setHealthy(true);
+      return;
     }
-
-    const fileGrew = currentSize > this.lastCheckedFileSize;
-    this.lastCheckedFileSize = currentSize;
-
-    if (!fileGrew) return; // No growth — nothing to warn about
-
     const now = Date.now();
-    const msSinceLastParse = this.lastParsedAt
-      ? now - this.lastParsedAt.getTime()
-      : Infinity;
-
-    const shouldBeHealthy = msSinceLastParse < HEALTH_STALE_THRESHOLD_MS;
-
-    if (shouldBeHealthy !== this.healthy) {
-      this.healthy = shouldBeHealthy;
-      this.emitHealthStatus();
-    }
+    this.unreadableSince ??= now;
+    if (now - this.unreadableSince >= UNREADABLE_THRESHOLD_MS) this.setHealthy(false);
   }
 
-  /**
-   * Emits the current health status to listeners.
-   */
-  private emitHealthStatus(): void {
-    const status: LogHealthStatus = {
-      healthy: this.healthy,
-      lastParsedAt: this.lastParsedAt?.toISOString() ?? null,
-      fileSizeBytes: this.lastCheckedFileSize,
-    };
-    console.log(`[logWatcher] Health status changed: ${this.healthy ? 'OK' : 'WARNING'}`);
+  private setHealthy(healthy: boolean): void {
+    if (healthy === this.healthy) return;
+    this.healthy = healthy;
+    console.log(`[logWatcher] Health status changed: ${healthy ? 'OK' : 'WARNING'}`);
+    const status: LogHealthStatus = { healthy };
     this.emit('healthStatus', status);
   }
 
@@ -323,10 +292,7 @@ export class LogWatcher extends EventEmitter {
    * Stops the file watcher and cleans up.
    */
   async stop(): Promise<void> {
-    if (this.healthCheckTimer) {
-      clearInterval(this.healthCheckTimer);
-      this.healthCheckTimer = null;
-    }
+    this.unreadableSince = null;
     if (this.watcher) {
       await this.watcher.close();
       this.watcher = null;

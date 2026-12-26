@@ -150,7 +150,7 @@ export default function GlobalBanners(): React.JSX.Element | null {
       {showHealth && (
         <StatusBanner
           variant="warning"
-          message="Log format may have changed — no events parsed in several minutes despite log file growth. Some activity may not be tracked."
+          message="Claude Desktop's log format may have changed — COG can't read its new entries. Cowork session activity may not be tracked."
           onDismiss={() => setHealthDismissedAt(health.triggerId)}
         />
       )}
