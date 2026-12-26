@@ -24,11 +24,20 @@ export function promptTokens(tokens: TokenCounts): number {
   return tokens.inputTokens + tokens.cacheReadTokens + tokens.cacheCreationTokens;
 }
 
+/** Speed a request was served at, from `usage.speed`. */
+export type RequestSpeed = 'standard' | 'fast';
+
 /**
- * The rates one request pays: the long-context tier when the model has one and
- * the request's prompt is over its threshold, otherwise the base rates.
+ * The rates one request pays: the fast rates when it ran in fast mode and the
+ * model has them, else the long-context tier when the model has one and the
+ * request's prompt is over its threshold, otherwise the base rates.
  */
-export function ratesForRequest(pricing: ModelPricing, tokens: TokenCounts): ModelRates {
+export function ratesForRequest(
+  pricing: ModelPricing,
+  tokens: TokenCounts,
+  speed: RequestSpeed = 'standard'
+): ModelRates {
+  if (speed === 'fast' && pricing.fast) return pricing.fast;
   const tier = pricing.longContext;
   return tier && promptTokens(tokens) > tier.thresholdTokens ? tier : pricing;
 }
@@ -53,21 +62,25 @@ function costAtRates(rates: ModelRates, tokens: TokenCounts): number {
 }
 
 /**
- * Cost of ONE API request. Picks the long-context tier from this request's own
- * prompt size (CGUI-143), so callers must pass a single request's usage —
+ * Cost of ONE API request. Picks the fast rates from its speed (CGUI-151) and
+ * the long-context tier from its own prompt size (CGUI-143), so callers must pass a single request's usage —
  * summing requests first would push a session of small prompts into the
  * higher tier. Takes the already-resolved pricing so a per-request loop does
  * one lookup (and at most one unknown-model warning) per session.
  */
-export function calculateRequestCost(pricing: ModelPricing, tokens: TokenCounts): number {
-  return costAtRates(ratesForRequest(pricing, tokens), tokens);
+export function calculateRequestCost(
+  pricing: ModelPricing,
+  tokens: TokenCounts,
+  speed: RequestSpeed = 'standard'
+): number {
+  return costAtRates(ratesForRequest(pricing, tokens, speed), tokens);
 }
 
 /**
  * Computes cost_usd from token totals that may span many requests (stored
- * session or hour totals). Totals don't say how big each prompt was, so a
- * model with a long-context tier is priced at its base rates here — an
- * undercount for any request that crossed the threshold. The importer prices
+ * session or hour totals). Totals don't say how big each prompt was or which
+ * requests ran in fast mode, so everything is priced at the base rates here —
+ * an undercount for long prompts on a tiered model and for fast requests. The importer prices
  * per request with calculateRequestCost instead; this is the fallback for
  * rows whose transcripts are gone.
  *
