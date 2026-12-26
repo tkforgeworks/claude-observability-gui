@@ -111,11 +111,13 @@ function matchCoworkSessionCliMapped(parsed: ParsedLine): LogEvent | null {
 }
 
 /**
- * Matches: `[Lifecycle] Session local_xxx: idle → initializing`
- * Indicates the user sent a message and a turn is starting.
+ * Matches: `[Lifecycle] Session local_xxx: idle → initializing` and
+ * `[Lifecycle] Session local_xxx: initializing → running`.
+ * A session's first turn only writes the second (CGUI-91); later turns write
+ * both. `data.from` tells insertCoworkTurn which one it was.
  */
 const TURN_STARTED_RE = new RegExp(
-  `^\\[Lifecycle\\] Session (local_[\\w-]+): (idle) ${ARROW_PATTERN} initializing$`
+  `^\\[Lifecycle\\] Session (local_[\\w-]+): (?:(idle) ${ARROW_PATTERN} initializing|(initializing) ${ARROW_PATTERN} running)$`
 );
 
 function matchCoworkTurnStarted(parsed: ParsedLine): LogEvent | null {
@@ -125,7 +127,7 @@ function matchCoworkTurnStarted(parsed: ParsedLine): LogEvent | null {
     type: 'cowork_turn_started',
     timestamp: parsed.timestamp,
     sessionId: match[1],
-    data: { from: match[2] },
+    data: { from: match[2] ?? match[3] },
   };
 }
 
