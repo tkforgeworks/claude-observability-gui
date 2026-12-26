@@ -58,13 +58,18 @@ function matchAppLaunch(parsed: ParsedLine): LogEvent | null {
 }
 
 /**
- * Matches: `beforeQuit: handler fired, going down`
- * The beforeQuit handler fires twice during shutdown — once to start cleanup
- * and once after cleanup completes. We match both but dedup happens in the
- * DB layer (closeAppSession updates only the most recent open session).
+ * Matches the messages Claude Desktop writes on its way out:
+ * - `beforeQuit: handler fired, going down` (normal quit)
+ * - `beforeQuitForUpdate handler fired, going down for update`
+ * - `Windows session ending (shutdown) - quitting the app`, also `(close-app)`
+ *
+ * One shutdown can write several of these. The DB layer keeps the first
+ * (closeAppSession only updates a session without a quit).
  */
+const APP_QUIT_RE = /^(?:beforeQuit:|beforeQuitForUpdate handler fired|Windows session ending \([\w-]+\) - quitting the app)/;
+
 function matchAppQuit(parsed: ParsedLine): LogEvent | null {
-  if (!parsed.message.startsWith('beforeQuit:')) return null;
+  if (!APP_QUIT_RE.test(parsed.message)) return null;
   return {
     type: 'app_quit',
     timestamp: parsed.timestamp,
@@ -110,7 +115,7 @@ function matchCoworkSessionCliMapped(parsed: ParsedLine): LogEvent | null {
  * Indicates the user sent a message and a turn is starting.
  */
 const TURN_STARTED_RE = new RegExp(
-  `^\\[Lifecycle\\] Session (local_[\\w-]+): idle ${ARROW_PATTERN} initializing$`
+  `^\\[Lifecycle\\] Session (local_[\\w-]+): (idle) ${ARROW_PATTERN} initializing$`
 );
 
 function matchCoworkTurnStarted(parsed: ParsedLine): LogEvent | null {
@@ -120,6 +125,7 @@ function matchCoworkTurnStarted(parsed: ParsedLine): LogEvent | null {
     type: 'cowork_turn_started',
     timestamp: parsed.timestamp,
     sessionId: match[1],
+    data: { from: match[2] },
   };
 }
 
@@ -140,11 +146,12 @@ function matchCoworkTurnCompleted(parsed: ParsedLine): LogEvent | null {
 }
 
 /**
- * Matches: `[Lifecycle] Session local_xxx: running → idle`
+ * Matches: `[Lifecycle] Session local_xxx: running → idle`, or
+ * `stopping → idle` when the user stopped the turn.
  * Indicates the turn has fully ended (after cleanup).
  */
 const TURN_ENDED_RE = new RegExp(
-  `^\\[Lifecycle\\] Session (local_[\\w-]+): running ${ARROW_PATTERN} idle$`
+  `^\\[Lifecycle\\] Session (local_[\\w-]+): (?:running|stopping) ${ARROW_PATTERN} idle$`
 );
 
 function matchCoworkTurnEnded(parsed: ParsedLine): LogEvent | null {
