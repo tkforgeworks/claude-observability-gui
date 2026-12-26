@@ -1295,7 +1295,8 @@ export function recalculateAllCosts(db: Database.Database): void {
  * Sessions whose JSONL still exists are repriced exactly by the next scan
  * (every upsert rewrites cost_usd); this covers the ones Claude Code has
  * already cleaned up. Stored rows don't keep the 5m/1h cache-write split, so
- * every cache write is priced at the 5-minute rate — a slight undercount
+ * every cache write is priced at the 5-minute rate, nor which requests ran in
+ * fast mode, so those are priced at standard rates — a slight undercount
  * rather than leaving the session out of totals entirely. They don't keep
  * per-request models either (CGUI-144), so the whole session is priced at its
  * first model: a session left unpriced by a subagent's model is only repriced

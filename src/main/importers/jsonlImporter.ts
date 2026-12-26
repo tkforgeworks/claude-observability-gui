@@ -36,6 +36,8 @@ export interface JsonlRecord {
       output_tokens?: number;
       cache_creation_input_tokens?: number;
       cache_read_input_tokens?: number;
+      /** 'fast' when the request was served in fast mode (CGUI-151) */
+      speed?: string;
       cache_creation?: {
         ephemeral_5m_input_tokens?: number;
         ephemeral_1h_input_tokens?: number;
@@ -502,9 +504,19 @@ export class JsonlImporter {
     };
     const chunkPricing = new Map(finalChunks.map(rec => [rec, requestPricing(rec)]));
     const priced = model !== null && unpricedModel === null;
+    const noFastRates = new Set<string>();
+    for (const rec of finalChunks) {
+      if (rec.message?.usage?.speed === 'fast' && chunkPricing.get(rec)?.fast === undefined) {
+        noFastRates.add(rec.message.model ?? String(model));
+      }
+    }
+    for (const m of noFastRates) {
+      console.warn(`[costCalculator] No fast-mode rates for ${m}, pricing at standard rates`);
+    }
     const requestCost = (rec: JsonlRecord, t: TokenCounts): number => {
       const p = chunkPricing.get(rec);
-      return priced && p ? calculateRequestCost(p, t) : 0;
+      const speed = rec.message?.usage?.speed === 'fast' ? 'fast' : 'standard';
+      return priced && p ? calculateRequestCost(p, t, speed) : 0;
     };
 
     // Sum tokens

@@ -17,6 +17,7 @@ function assistantRecord(overrides: {
   timestamp?: string;
   inputTokens?: number;
   outputTokens?: number;
+  speed?: string;
 }): JsonlRecord {
   return {
     type: 'assistant',
@@ -32,6 +33,7 @@ function assistantRecord(overrides: {
         output_tokens: overrides.outputTokens ?? 0,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 0,
+        ...(overrides.speed && { speed: overrides.speed }),
       },
     },
   };
@@ -236,6 +238,39 @@ describe('aggregateSession per-request pricing (CGUI-143)', () => {
     expect(session!.hours.every(h => h.costUsd === null)).toBe(true);
     expect(warn).toHaveBeenCalledTimes(1); // once per session, not per request
     warn.mockRestore();
+  });
+});
+
+describe('aggregateSession fast mode (CGUI-151)', () => {
+  const request = (model: string, requestId: string, hour: number, speed?: string) =>
+    assistantRecord({
+      model, requestId, speed, timestamp: `2026-12-01T${hour}:05:00.000Z`,
+      inputTokens: 100_000, outputTokens: 10_000,
+    });
+  const standard = 100_000 * 4e-6 + 10_000 * 20e-6; // Opus 5.5
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('prices each request at the speed it ran at, in the session and its hours', () => {
+    const session = importer.aggregateSession('session-1', [
+      request('claude-opus-5-5', 'r1', 10),
+      request('claude-opus-5-5', 'r2', 11, 'standard'),
+      request('claude-opus-5-5', 'r3', 12, 'fast'),
+    ], []);
+    expect(session!.costUsd).toBeCloseTo(standard * 4, 10);
+    const hourly = session!.hours.map(h => h.costUsd!);
+    [standard, standard, standard * 2].forEach((cost, i) => expect(hourly[i]).toBeCloseTo(cost, 10));
+  });
+
+  it('prices fast requests on a model without fast rates as standard, warning once', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const session = importer.aggregateSession('session-1', [
+      request('claude-sonnet-5-5', 'r1', 10, 'fast'),
+      request('claude-sonnet-5-5', 'r2', 11, 'fast'),
+    ], []);
+    expect(session!.costUsd).toBeCloseTo(2 * (100_000 * 2e-6 + 10_000 * 10e-6), 10);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('claude-sonnet-5-5'));
   });
 });
 

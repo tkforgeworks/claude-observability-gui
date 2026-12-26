@@ -259,6 +259,25 @@ describe('calculateRequestCost', () => {
   });
 });
 
+describe('calculateRequestCost in fast mode (CGUI-151)', () => {
+  const t = tokens({
+    inputTokens: 1_000, outputTokens: 2_000, cacheReadTokens: 50_000,
+    cacheCreationTokens: 30_000, cacheCreation1hTokens: 10_000,
+  });
+
+  it('prices every token type, cache included, off the fast input price', () => {
+    // Opus 5.5 fast: $8 in, $40 out, $0.40 read, $10 5m write, $16 1h write
+    expect(calculateRequestCost(getPricing('claude-opus-5-5')!, t, 'fast')).toBeCloseTo(
+      1_000 * 8e-6 + 2_000 * 40e-6 + 50_000 * 0.4e-6 + 20_000 * 10e-6 + 10_000 * 16e-6, 10
+    );
+  });
+
+  it('uses the standard rates for a model without fast rates', () => {
+    const sonnet = getPricing('claude-sonnet-5-5')!;
+    expect(calculateRequestCost(sonnet, t, 'fast')).toBe(calculateRequestCost(sonnet, t));
+  });
+});
+
 describe('calculateCost on totals for a tiered model', () => {
   it('uses the base tier, since totals carry no per-request prompt size', () => {
     const result = calculateCost('claude-haiku-5-5', tokens({ inputTokens: 1_000_000 }));

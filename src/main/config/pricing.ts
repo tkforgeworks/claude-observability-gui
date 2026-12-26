@@ -8,7 +8,9 @@
  *
  * Last updated: 2026-12-23 (CGUI-158: added claude-opus-5-6 and
  * claude-sonnet-5-6; rates verified against
- * platform.claude.com/docs/en/about-claude/pricing on 2026-12-23)
+ * platform.claude.com/docs/en/about-claude/pricing on 2026-12-23).
+ * Fast-mode rates verified 2026-12-25 (CGUI-151) against
+ * platform.claude.com/docs/en/build-with-claude/fast-mode
  */
 
 export interface ModelRates {
@@ -41,6 +43,14 @@ export interface LongContextTier extends ModelRates {
 export interface ModelPricing extends ModelRates {
   /** Present only on models priced by prompt length (Haiku 5.5). */
   longContext?: LongContextTier;
+  /**
+   * Rates for requests served in fast mode (`usage.speed: "fast"`, CGUI-151).
+   * Present only on models documented to support it. Cache rates apply the
+   * model's usual multipliers to the fast input price. Fast rates cover the
+   * whole context window, so they take precedence over `longContext` (no
+   * model has both today).
+   */
+  fast?: ModelRates;
 }
 
 const HAIKU_4_5: ModelPricing = {
@@ -59,6 +69,13 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheWritePerMillion: 10.0,
     cacheReadPerMillion: 0.20,
     cacheWrite1hPerMillion: 16.0, // 2× input price
+    fast: {
+      inputPerMillion: 16.0,
+      outputPerMillion: 80.0,
+      cacheWritePerMillion: 20.0,
+      cacheReadPerMillion: 0.4,
+      cacheWrite1hPerMillion: 32.0, // 2× fast input price
+    },
   },
   // Limited-availability twin of Fable 5.2: same rates,
   // including the 0.025× cache-read rate.
@@ -68,6 +85,13 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheWritePerMillion: 10.0,
     cacheReadPerMillion: 0.20,
     cacheWrite1hPerMillion: 16.0, // 2× input price
+    fast: {
+      inputPerMillion: 16.0,
+      outputPerMillion: 80.0,
+      cacheWritePerMillion: 20.0,
+      cacheReadPerMillion: 0.4,
+      cacheWrite1hPerMillion: 32.0, // 2× fast input price
+    },
   },
   // Cache reads on Fable 5.1 are 0.025× input (not the standard 0.1×) —
   // $0.25/MTok, per the pricing page's footnote.
@@ -108,6 +132,13 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheWritePerMillion: 5.0,
     cacheReadPerMillion: 0.2,
     cacheWrite1hPerMillion: 8.0, // 2× input price
+    fast: {
+      inputPerMillion: 8.0,
+      outputPerMillion: 40.0,
+      cacheWritePerMillion: 10.0,
+      cacheReadPerMillion: 0.4,
+      cacheWrite1hPerMillion: 16.0, // 2× fast input price
+    },
   },
   // Opus 5.5 launched below Opus 5 ($4/$20). Cache reads are 0.05× input
   // ($0.20) per the pricing page's footnote; cache writes are the standard
@@ -118,6 +149,13 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheWritePerMillion: 5.0,
     cacheReadPerMillion: 0.2,
     cacheWrite1hPerMillion: 8.0, // 2× input price
+    fast: {
+      inputPerMillion: 8.0,
+      outputPerMillion: 40.0,
+      cacheWritePerMillion: 10.0,
+      cacheReadPerMillion: 0.4,
+      cacheWrite1hPerMillion: 16.0, // 2× fast input price
+    },
   },
   // Same rates as Sonnet 5.5, including the 0.05× cache-read rate (CGUI-158).
   'claude-sonnet-5-6': {
@@ -152,6 +190,13 @@ export const PRICING_TABLE: Record<string, ModelPricing> = {
     cacheWritePerMillion: 6.25,
     cacheReadPerMillion: 0.5,
     cacheWrite1hPerMillion: 10.0, // 2× input price
+    fast: {
+      inputPerMillion: 10.0,
+      outputPerMillion: 50.0,
+      cacheWritePerMillion: 12.5,
+      cacheReadPerMillion: 1.0,
+      cacheWrite1hPerMillion: 20.0, // 2× fast input price
+    },
   },
   'claude-opus-4-8': {
     inputPerMillion: 5.0,
