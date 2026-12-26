@@ -420,9 +420,8 @@ export interface HeatmapDay {
 // ---------------------------------------------------------------------------
 
 export interface LogHealthStatus {
+  /** False when new log lines no longer have the known format. */
   healthy: boolean;
-  lastParsedAt: string | null;  // ISO 8601 timestamp of last successful parse
-  fileSizeBytes: number;
 }
 
 export interface LogConnectionStatus {
