@@ -10,10 +10,18 @@ import path from 'path';
 import type { LogEvent } from '../../shared/ipc-types';
 
 jest.mock('../services/unmatchedLogWriter', () => ({ writeUnmatchedLine: jest.fn() }));
-jest.mock('../services/logPathDiscovery', () => ({ getLogPathStatus: jest.fn() }));
+jest.mock('../services/logPathDiscovery', () => ({
+  getLogPathStatus: jest.fn(),
+  discoverLogPath: jest.fn(),
+  findRetainedLogs: jest.fn(() => []),
+  lastWrittenMs: (file: string) => jest.requireActual('fs').statSync(file).mtimeMs,
+}));
+jest.mock('../services/logHistoryImport', () => ({ importRetainedLogs: jest.fn() }));
 jest.mock('../services/logEventStore', () => ({ applyLogEvent: jest.fn(() => 'new') }));
 
 import { LogWatcher } from '../services/logWatcher';
+import { importRetainedLogs } from '../services/logHistoryImport';
+import { discoverLogPath, findRetainedLogs, getLogPathStatus } from '../services/logPathDiscovery';
 import { writeUnmatchedLine } from '../services/unmatchedLogWriter';
 
 const launch = (time: string) => `2026-12-01 ${time} [info] Starting app {\n`;
@@ -109,4 +117,90 @@ describe('LogWatcher', () => {
     await appendAfter(1, heartbeat('10:05:00'));
     expect(health).toEqual([false, true]);
   }, 20_000);
+});
+
+describe('LogWatcher following a discovered log (CGUI-157)', () => {
+  let dir: string;
+  let oldLog: string;
+  let newLog: string;
+  let watcher: LogWatcher;
+  let seen: string[];
+  const checkRelocation = () =>
+    (watcher as unknown as { checkRelocation: () => Promise<void> }).checkRelocation();
+
+  function discovered(file: string | null): void {
+    (discoverLogPath as jest.Mock).mockReturnValue(file);
+    (getLogPathStatus as jest.Mock).mockReturnValue(
+      file ? { path: file, source: 'auto-discovered', valid: true } : { path: null, source: 'not-found', valid: false }
+    );
+  }
+  function writeLog(file: string, time: string, minutesAgo: number): void {
+    fs.writeFileSync(file, launch(time));
+    const at = new Date(Date.now() - minutesAgo * 60_000);
+    fs.utimesSync(file, at, at);
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cog-relocate-'));
+    oldLog = path.join(dir, 'old.log');
+    newLog = path.join(dir, 'new.log');
+    seen = [];
+    watcher = new LogWatcher({} as never);
+    watcher.on('event', (e: LogEvent) => seen.push(e.timestamp.slice(11)));
+    (importRetainedLogs as jest.Mock).mockClear();
+  });
+
+  afterEach(async () => {
+    await watcher.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  test('switches when the tailed log is frozen and another is being written', async () => {
+    writeLog(oldLog, '09:00:00', 30);
+    discovered(oldLog);
+    await watcher.start();
+    writeLog(newLog, '10:00:00', 0);
+    discovered(newLog);
+    await checkRelocation();
+    expect(seen).toEqual(['09:00:00', '10:00:00']);
+    expect(watcher.watching).toBe(true);
+  });
+
+  test('stays put while both logs are fresh', async () => {
+    writeLog(oldLog, '09:00:00', 1);
+    discovered(oldLog);
+    await watcher.start();
+    writeLog(newLog, '10:00:00', 0);
+    discovered(newLog);
+    await checkRelocation();
+    expect(seen).toEqual(['09:00:00']);
+  });
+
+  test('connects once a log appears after none was found', async () => {
+    discovered(null);
+    await watcher.start();
+    expect(watcher.watching).toBe(false);
+    writeLog(newLog, '10:00:00', 0);
+    discovered(newLog);
+    await checkRelocation();
+    expect(watcher.watching).toBe(true);
+  });
+
+  test('imports the other retained logs, but not for a settings override', async () => {
+    writeLog(oldLog, '09:00:00', 30);
+    writeLog(newLog, '10:00:00', 0);
+    (findRetainedLogs as jest.Mock).mockReturnValue([oldLog, newLog]);
+    discovered(newLog);
+    await watcher.start();
+    expect(importRetainedLogs).toHaveBeenCalledWith(expect.anything(), [oldLog]);
+    await watcher.stop();
+
+    (importRetainedLogs as jest.Mock).mockClear();
+    (getLogPathStatus as jest.Mock).mockReturnValue({ path: newLog, source: 'settings-override', valid: true });
+    await watcher.start();
+    expect(importRetainedLogs).not.toHaveBeenCalled();
+  });
 });
