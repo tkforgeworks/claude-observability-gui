@@ -66,7 +66,7 @@ describe('getPricing', () => {
       'should return pricing for %s with the 0.025x cache-read rate (CGUI-150)',
       (model) => {
         const pricing = getPricing(model);
-        expect(pricing).toEqual({
+        expect(pricing).toMatchObject({
           inputPerMillion: 8.0,
           outputPerMillion: 40.0,
           cacheWritePerMillion: 10.0,
@@ -83,7 +83,7 @@ describe('getPricing', () => {
       ['claude-sonnet-5-6', { inputPerMillion: 2, outputPerMillion: 10, cacheWritePerMillion: 2.5, cacheReadPerMillion: 0.1, cacheWrite1hPerMillion: 4 }],
     ])('should return pricing for %s with the 0.05x cache-read rate (CGUI-158)', (model, expected) => {
       const pricing = getPricing(model);
-      expect(pricing).toEqual(expected);
+      expect(pricing).toMatchObject(expected);
       expect(pricing!.cacheReadPerMillion).toBeCloseTo(0.05 * pricing!.inputPerMillion, 6);
     });
 
@@ -182,6 +182,34 @@ describe('getPricing', () => {
         .filter(([, p]) => p.longContext)
         .map(([m]) => m);
       expect(tiered).toEqual(['claude-haiku-5-5']);
+    });
+  });
+
+  describe('fast-mode rates (CGUI-151)', () => {
+    it.each([
+      ['claude-fable-5-2', 16, 80],
+      ['claude-mythos-5-2', 16, 80],
+      ['claude-opus-5-6', 8, 40],
+      ['claude-opus-5-5', 8, 40],
+      ['claude-opus-5', 10, 50],
+    ])('charges %s $%d input / $%d output', (model, input, output) => {
+      expect(getPricing(model)!.fast).toMatchObject({ inputPerMillion: input, outputPerMillion: output });
+    });
+
+    it('exist only on models that support fast mode, at 2× every standard rate', () => {
+      const withFast = Object.entries(PRICING_TABLE).filter(([, p]) => p.fast);
+      expect(withFast.map(([m]) => m).sort()).toEqual([
+        'claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6',
+      ]);
+      for (const [, p] of withFast) {
+        expect(p.fast).toEqual({
+          inputPerMillion: p.inputPerMillion * 2,
+          outputPerMillion: p.outputPerMillion * 2,
+          cacheWritePerMillion: p.cacheWritePerMillion * 2,
+          cacheReadPerMillion: p.cacheReadPerMillion * 2,
+          cacheWrite1hPerMillion: p.cacheWrite1hPerMillion! * 2,
+        });
+      }
     });
   });
 

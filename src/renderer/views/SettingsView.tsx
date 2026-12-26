@@ -280,7 +280,7 @@ function LogPathSection(): React.JSX.Element {
         ? 'Not Found'
         : 'Invalid Path';
   const sourceLabel = status.source === 'auto-discovered'
-    ? 'Auto-discovered (MSIX)'
+    ? 'Auto-discovered'
     : status.source === 'settings-override'
       ? 'Settings override'
       : unsupported

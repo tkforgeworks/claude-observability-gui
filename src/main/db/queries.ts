@@ -146,13 +146,14 @@ export function queryTodaySummary(db: Database.Database): TodaySummary {
     ? null
     : (hourCost ?? 0) + (legacyCost ?? 0);
 
-  // Cowork sessions active in the last 24h
+  // Cowork sessions active in the last 24h. A NULL ended_at means no turn was
+  // seen to finish (CGUI-155), not that the session is still running, so it
+  // must not count as activity on its own.
   const coworkRow = db.prepare<[string, string], { cnt: number }>(`
     SELECT COUNT(*) as cnt
     FROM cowork_sessions
     WHERE started_at >= ?
-       OR (ended_at IS NOT NULL AND ended_at >= ?)
-       OR (ended_at IS NULL AND started_at IS NOT NULL)
+       OR ended_at >= ?
   `).get(cutoff, cutoff);
 
   const coworkSessionCount = coworkRow?.cnt ?? 0;
@@ -339,9 +340,13 @@ export function insertAppFocusEvent(
 }
 
 /**
- * Closes the most recent open app session (quit_at IS NULL) by setting
- * quit_at and computing duration_seconds. If no open session exists, this
- * is a no-op (the monitor may have missed the launch event).
+ * Records a quit on the app session it belongs to: the latest one launched
+ * before it, and only if that session has no quit yet. An older session left
+ * open by a crash keeps quit_at NULL, and a quit replayed from the start of
+ * the log can't touch a newer launch (CGUI-155).
+ *
+ * The comparison is strict because an update relaunches within a second or
+ * two of the quit, so a launch in the same second is the next session.
  */
 export function closeAppSession(
   db: Database.Database,
@@ -353,13 +358,14 @@ export function closeAppSession(
         duration_seconds = CAST(
           (julianday(?) - julianday(launched_at)) * 86400 AS INTEGER
         )
-    WHERE id = (
-      SELECT id FROM app_sessions
-      WHERE quit_at IS NULL
-      ORDER BY launched_at DESC
-      LIMIT 1
-    )
-  `).run(quitAt, quitAt);
+    WHERE quit_at IS NULL
+      AND id = (
+        SELECT id FROM app_sessions
+        WHERE launched_at < ?
+        ORDER BY launched_at DESC
+        LIMIT 1
+      )
+  `).run(quitAt, quitAt, quitAt);
   return result.changes > 0;
 }
 
@@ -399,99 +405,138 @@ export function updateCoworkSessionCliId(
   return result.changes > 0;
 }
 
+/** Lifecycle state a session left when its turn started. */
+export type TurnStartedFrom = 'idle' | 'initializing';
+
+/** Repeats of a turn's `idle → initializing` line within this are one start. */
+const TURN_START_REPEAT_SECONDS = 5;
+
+/** Whether the app was launched after `from`, up to and including `to`. */
+function wasAppLaunchedBetween(db: Database.Database, from: string, to: string): boolean {
+  return db.prepare(
+    'SELECT 1 FROM app_sessions WHERE launched_at > ? AND launched_at <= ? LIMIT 1'
+  ).get(from, to) !== undefined;
+}
+
 /**
- * Records the start of a new cowork turn. The turn stays "open" (ended_at
- * will be updated by completeCoworkTurn when the turn finishes).
+ * Derives a session's turn_count and ended_at from its finished turns. Both
+ * are always recomputed, never incremented, so replaying the log can't drift
+ * them. A session with no finished turn has no known end (NULL).
+ */
+function refreshCoworkSessionTotals(db: Database.Database, sessionId: string): void {
+  db.prepare(`
+    UPDATE cowork_sessions
+    SET turn_count = (SELECT COUNT(*) FROM cowork_turns t
+                      WHERE t.session_id = cowork_sessions.session_id AND t.ended_at != ''),
+        ended_at   = (SELECT MAX(t.ended_at) FROM cowork_turns t
+                      WHERE t.session_id = cowork_sessions.session_id AND t.ended_at != '')
+    WHERE session_id = ?
+  `).run(sessionId);
+}
+
+/**
+ * Records the start of a cowork turn unless an existing turn already covers
+ * it. The turn stays open (ended_at = '', the column is NOT NULL) until
+ * completeCoworkTurn or closeOpenCoworkTurns ends it.
  *
- * Dedup: skip if an open turn already exists for this session (started_at
- * set but ended_at placeholder not yet overwritten).
+ * Two log lines can start a turn (CGUI-91): `idle → initializing`, which a
+ * session's first turn doesn't have, and `initializing → running`, which
+ * every turn has a few seconds later. Desktop has also written lines twice,
+ * up to a second apart, and the whole log is replayed on every start. So a
+ * start is judged against the latest turn at or before it, rather than by
+ * matching its exact timestamp.
  */
 export function insertCoworkTurn(
   db: Database.Database,
   sessionId: string,
-  startedAt: string
+  startedAt: string,
+  startedFrom: TurnStartedFrom
 ): boolean {
-  // Use a placeholder ended_at that will be overwritten on completion.
-  // We need ended_at NOT NULL per schema, so use empty string as sentinel.
-  // Dedup on session_id + started_at so backfill doesn't create duplicates
-  // for already-completed turns.
-  const result = db.prepare(`
-    INSERT INTO cowork_turns (session_id, started_at, ended_at)
-    SELECT ?, ?, ''
-    WHERE NOT EXISTS (
-      SELECT 1 FROM cowork_turns
-      WHERE session_id = ? AND started_at = ?
-    )
-  `).run(sessionId, startedAt, sessionId, startedAt);
-  return result.changes > 0;
+  const latest = db.prepare<[string, string], { started_at: string; ended_at: string }>(`
+    SELECT started_at, ended_at FROM cowork_turns
+    WHERE session_id = ? AND started_at <= ?
+    ORDER BY started_at DESC, id DESC
+    LIMIT 1
+  `).get(sessionId, startedAt);
+
+  if (latest) {
+    if (latest.started_at === startedAt) return false;
+    if (latest.ended_at !== '') {
+      if (latest.ended_at > startedAt) return false;
+    } else if (!wasAppLaunchedBetween(db, latest.started_at, startedAt)) {
+      // Reaching 'running' continues the open turn. Leaving 'idle' means the
+      // open turn is over and its end was never logged, unless it's a repeat.
+      if (startedFrom === 'initializing') return false;
+      const gapMs = new Date(startedAt).getTime() - new Date(latest.started_at).getTime();
+      if (gapMs < TURN_START_REPEAT_SECONDS * 1000) return false;
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO cowork_turns (session_id, started_at, ended_at) VALUES (?, ?, '')`
+  ).run(sessionId, startedAt);
+  return true;
 }
 
 /**
- * Completes the most recent open turn for a session — sets ended_at,
- * computes duration_seconds, and increments the session's turn_count.
+ * Ends a session's latest turn started at or before `endedAt`, if it is still
+ * open. Earlier turns whose end was never logged stay open: this end isn't
+ * theirs. A turn also can't outlive the app process, so an end logged after a
+ * relaunch doesn't apply.
  */
+function endLatestTurn(db: Database.Database, sessionId: string, endedAt: string): boolean {
+  const result = db.prepare(`
+    UPDATE cowork_turns
+    SET ended_at = @endedAt,
+        duration_seconds = CAST(
+          (julianday(@endedAt) - julianday(started_at)) * 86400 AS INTEGER
+        )
+    WHERE ended_at = ''
+      AND id = (
+        SELECT id FROM cowork_turns
+        WHERE session_id = @sessionId AND started_at <= @endedAt
+        ORDER BY started_at DESC, id DESC
+        LIMIT 1
+      )
+      -- On replay, the end of a turn that finished in the second this one started
+      AND NOT EXISTS (
+        SELECT 1 FROM cowork_turns
+        WHERE session_id = @sessionId AND ended_at = @endedAt
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM app_sessions a
+        WHERE a.launched_at > cowork_turns.started_at AND a.launched_at <= @endedAt
+      )
+  `).run({ sessionId, endedAt });
+  if (result.changes === 0) return false;
+  refreshCoworkSessionTotals(db, sessionId);
+  return true;
+}
+
+/** Records the end of a session's current turn. No-op if it already ended. */
 export function completeCoworkTurn(
   db: Database.Database,
   sessionId: string,
   endedAt: string
 ): boolean {
-  let wasNew = false;
-  const complete = db.transaction(() => {
-    // Close the open turn (ended_at = '' sentinel).
-    // Returns changes = 0 if the turn was already completed (backfill dedup).
-    const result = db.prepare(`
-      UPDATE cowork_turns
-      SET ended_at = ?,
-          duration_seconds = CAST(
-            (julianday(?) - julianday(started_at)) * 86400 AS INTEGER
-          )
-      WHERE session_id = ? AND ended_at = ''
-    `).run(endedAt, endedAt, sessionId);
-
-    wasNew = result.changes > 0;
-
-    // Only increment turn_count if we actually closed a turn
-    if (wasNew) {
-      db.prepare(`
-        UPDATE cowork_sessions
-        SET turn_count = turn_count + 1,
-            ended_at = ?
-        WHERE session_id = ?
-      `).run(endedAt, sessionId);
-    }
-  });
-  complete();
-  return wasNew;
+  return db.transaction(() => endLatestTurn(db, sessionId, endedAt))();
 }
 
 /**
- * Closes all open cowork sessions and their open turns at the given timestamp.
- * Called when an app_quit event fires — any session still running at quit time
- * was abandoned without a proper lifecycle close.
+ * Ends the turns that were running when the app quit. Sessions themselves
+ * aren't closed: they outlive app restarts, so a session's end only ever
+ * comes from its turns (CGUI-155).
  */
-export function closeAllOpenCoworkSessions(
+export function closeOpenCoworkTurns(
   db: Database.Database,
-  closedAt: string
+  quitAt: string
 ): void {
-  const close = db.transaction(() => {
-    // Close open turns (ended_at = '' sentinel)
-    db.prepare(`
-      UPDATE cowork_turns
-      SET ended_at = ?,
-          duration_seconds = CAST(
-            (julianday(?) - julianday(started_at)) * 86400 AS INTEGER
-          )
-      WHERE ended_at = ''
-    `).run(closedAt, closedAt);
-
-    // Close open cowork sessions
-    db.prepare(`
-      UPDATE cowork_sessions
-      SET ended_at = ?
-      WHERE ended_at IS NULL
-    `).run(closedAt);
-  });
-  close();
+  db.transaction(() => {
+    const open = db.prepare<[string], { session_id: string }>(
+      `SELECT DISTINCT session_id FROM cowork_turns WHERE ended_at = '' AND started_at < ?`
+    ).all(quitAt);
+    for (const { session_id } of open) endLatestTurn(db, session_id, quitAt);
+  })();
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,7 +1295,8 @@ export function recalculateAllCosts(db: Database.Database): void {
  * Sessions whose JSONL still exists are repriced exactly by the next scan
  * (every upsert rewrites cost_usd); this covers the ones Claude Code has
  * already cleaned up. Stored rows don't keep the 5m/1h cache-write split, so
- * every cache write is priced at the 5-minute rate — a slight undercount
+ * every cache write is priced at the 5-minute rate, nor which requests ran in
+ * fast mode, so those are priced at standard rates — a slight undercount
  * rather than leaving the session out of totals entirely. They don't keep
  * per-request models either (CGUI-144), so the whole session is priced at its
  * first model: a session left unpriced by a subagent's model is only repriced

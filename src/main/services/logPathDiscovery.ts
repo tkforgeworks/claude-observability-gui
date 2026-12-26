@@ -1,11 +1,14 @@
 /**
- * MSIX path auto-discovery for Claude Desktop's main.log.
+ * Auto-discovery of Claude Desktop's main.log on Windows.
  *
- * Claude Desktop on Windows is installed as an MSIX package. The log file lives at:
- *   %LOCALAPPDATA%\Packages\Claude_<hash>\LocalCache\Roaming\Claude\logs\main.log
+ * Desktop has moved its logs more than once (CGUI-157), and can leave the old
+ * file behind, frozen. Known locations under %LOCALAPPDATA%:
+ *   Claude\Logs\                                        since Aug 2026
+ *   Claude-Data\claude_<hash>\logs\                     older logs, moved Nov 2026
+ *   Packages\Claude_<hash>\LocalCache\Roaming\Claude\logs\   original MSIX location
  *
- * This module globs for that path on startup, caches the result in memory,
- * and falls back to the settings override (logFilePath) if the glob finds nothing.
+ * The most recently written main.log wins, not the first that exists. The
+ * settings override (logFilePath) takes priority over all of them.
  *
  * @see CGUI-12
  */
@@ -15,59 +18,68 @@ import path from 'path';
 import type { LogPathStatus } from '../../shared/ipc-types';
 import { loadSettings } from '../config/configStore';
 
-const MSIX_PACKAGE_PREFIX = 'Claude_';
-const MSIX_LOG_SUBPATH = 'LocalCache/Roaming/Claude/logs/main.log';
+/** main.log and its rotated copies (main1.log, ...), but not main-window.log. */
+const LOG_FILE_RE = /^main\d*\.log$/;
 
 let cachedAutoPath: string | null = null;
 
+/** Subdirectories of `parent` whose name starts with `prefix`, joined with `subpath`. */
+function matchingDirs(parent: string, prefix: string, subpath: string): string[] {
+  try {
+    return fs.readdirSync(parent, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && entry.name.toLowerCase().startsWith(prefix))
+      .map(entry => path.join(parent, entry.name, subpath));
+  } catch {
+    return []; // Location doesn't exist on this install
+  }
+}
+
+/** Every retained Desktop log in the known locations, rotated copies included. */
+export function findRetainedLogs(): string[] {
+  // Claude Desktop only exists on Windows/macOS, and these locations are
+  // Windows-only. Skip quietly on other platforms (CGUI-75).
+  const localAppData = process.env.LOCALAPPDATA;
+  if (process.platform !== 'win32' || !localAppData) return [];
+
+  const dirs = [
+    path.join(localAppData, 'Claude', 'Logs'),
+    ...matchingDirs(path.join(localAppData, 'Claude-Data'), 'claude_', 'logs'),
+    ...matchingDirs(path.join(localAppData, 'Packages'), 'claude_', path.join('LocalCache', 'Roaming', 'Claude', 'logs')),
+  ];
+  return dirs.flatMap((dir) => {
+    try {
+      return fs.readdirSync(dir).filter(name => LOG_FILE_RE.test(name)).map(name => path.join(dir, name));
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Last write time in ms, or null if the file is gone. */
+export function lastWrittenMs(filePath: string): number | null {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Scans %LOCALAPPDATA%\Packages for a directory matching Claude_* and checks
- * whether main.log exists inside it. Caches the first match.
- * Safe to call multiple times — re-scans each time to pick up new installs.
+ * Finds the most recently written main.log in the known locations and caches
+ * it for getLogPathStatus(). Safe to call repeatedly: re-scans every time.
  */
 export function discoverLogPath(): string | null {
-  // Claude Desktop only exists on Windows/macOS; the MSIX layout is
-  // Windows-only. Skip quietly on other platforms (CGUI-75).
-  if (process.platform !== 'win32') {
-    cachedAutoPath = null;
-    return null;
+  let newest: { file: string; writtenMs: number } | null = null;
+  for (const file of findRetainedLogs()) {
+    if (path.basename(file) !== 'main.log') continue;
+    const writtenMs = lastWrittenMs(file);
+    if (writtenMs !== null && (!newest || writtenMs > newest.writtenMs)) newest = { file, writtenMs };
   }
 
-  const localAppData = process.env.LOCALAPPDATA;
-  if (!localAppData) {
-    console.warn('[logPathDiscovery] LOCALAPPDATA env var not set — skipping auto-discovery');
-    cachedAutoPath = null;
-    return null;
-  }
-
-  const packagesDir = path.join(localAppData, 'Packages');
-  try {
-    if (!fs.existsSync(packagesDir)) {
-      cachedAutoPath = null;
-      console.log('[logPathDiscovery] Packages directory not found');
-      return null;
-    }
-
-    const entries = fs.readdirSync(packagesDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isDirectory() && entry.name.startsWith(MSIX_PACKAGE_PREFIX)) {
-        const candidate = path.join(packagesDir, entry.name, MSIX_LOG_SUBPATH);
-        if (fs.existsSync(candidate)) {
-          cachedAutoPath = candidate;
-          console.log(`[logPathDiscovery] Auto-discovered: ${cachedAutoPath}`);
-          return cachedAutoPath;
-        }
-      }
-    }
-
-    cachedAutoPath = null;
-    console.log('[logPathDiscovery] No MSIX log path found');
-  } catch (err) {
-    console.error('[logPathDiscovery] Discovery failed:', err);
-    cachedAutoPath = null;
-  }
-
-  return cachedAutoPath;
+  const found = newest?.file ?? null;
+  if (found !== cachedAutoPath) console.log(`[logPathDiscovery] Claude Desktop log: ${found ?? 'not found'}`);
+  cachedAutoPath = found;
+  return found;
 }
 
 /**
@@ -75,7 +87,7 @@ export function discoverLogPath(): string | null {
  *
  * Priority:
  *   1. Settings override (logFilePath) — if set, validate it exists
- *   2. Auto-discovered MSIX path — from cached glob result
+ *   2. Auto-discovered path — from the last discoverLogPath()
  *   3. Not found
  */
 export function getLogPathStatus(): LogPathStatus {

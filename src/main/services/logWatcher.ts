@@ -17,25 +17,25 @@ import readline from 'readline';
 import chokidar from 'chokidar';
 import type Database from 'better-sqlite3';
 import type { LogEvent, LogHealthStatus } from '../../shared/ipc-types';
-import { getLogPathStatus } from './logPathDiscovery';
+import { discoverLogPath, findRetainedLogs, getLogPathStatus, lastWrittenMs } from './logPathDiscovery';
+import { importRetainedLogs } from './logHistoryImport';
 import { parseLogEvent, isStructuredLine } from './logLineParser';
 import { writeUnmatchedLine } from './unmatchedLogWriter';
-import {
-  insertAppLaunch,
-  closeAppSession,
-  closeAllOpenCoworkSessions,
-  upsertCoworkSession,
-  updateCoworkSessionCliId,
-  insertCoworkTurn,
-  completeCoworkTurn,
-  insertAppFocusEvent,
-} from '../db/queries';
+import { applyLogEvent } from './logEventStore';
 
-/** How often the health check runs (ms) */
-const HEALTH_CHECK_INTERVAL_MS = 60_000;
+/**
+ * How long unreadable lines must keep arriving, with no structured line in
+ * between, before the log format counts as changed. Multi-line entries also
+ * lack the timestamp prefix, but they are written in one go; spread over
+ * minutes, they mean the prefix itself is gone.
+ */
+const UNREADABLE_THRESHOLD_MS = 2 * 60_000;
 
-/** Time without a successful parse before warning (ms) — 5 min for testing */
-const HEALTH_STALE_THRESHOLD_MS = 5 * 60_000;
+/** How often to check whether Desktop has moved its log. */
+const RELOCATION_CHECK_MS = 60_000;
+
+/** How far behind another log the tailed one must be before switching. */
+const STALE_LOG_MS = 5 * 60_000;
 
 /** Events emitted by LogWatcher */
 export interface LogWatcherEvents {
@@ -58,11 +58,10 @@ export class LogWatcher extends EventEmitter {
   private isWatching: boolean = false;
   private fileOffset: number = 0;
   private reading: boolean = false;
+  private relocationTimer: ReturnType<typeof setInterval> | null = null;
 
-  // Health check state
-  private healthCheckTimer: ReturnType<typeof setInterval> | null = null;
-  private lastParsedAt: Date | null = null;
-  private lastCheckedFileSize: number = 0;
+  // Log format health (CGUI-156)
+  private unreadableSince: number | null = null;
   private healthy: boolean = true;
 
   constructor(db: Database.Database) {
@@ -72,7 +71,8 @@ export class LogWatcher extends EventEmitter {
 
   /**
    * Starts watching the log file. Uses the path from logPathDiscovery
-   * (CGUI-12) unless an explicit path is provided.
+   * (CGUI-12) unless an explicit path is provided. An auto-discovered log is
+   * followed if Desktop moves it, also when none was found yet (CGUI-157).
    */
   async start(logFilePath?: string): Promise<void> {
     if (this.isWatching) {
@@ -81,6 +81,7 @@ export class LogWatcher extends EventEmitter {
     }
 
     // Resolve the log file path
+    let autoDiscovered = false;
     if (logFilePath) {
       this.logFilePath = logFilePath;
     } else {
@@ -93,6 +94,7 @@ export class LogWatcher extends EventEmitter {
           console.log('[logWatcher] Claude Desktop integration not available on this platform — watcher not started');
           return;
         }
+        if (status.source !== 'settings-override') this.followRelocations();
         const reason = status.source === 'not-found'
           ? 'Claude Desktop log not found — is Claude Desktop installed?'
           : `Log path invalid: ${status.path}`;
@@ -101,7 +103,9 @@ export class LogWatcher extends EventEmitter {
         return;
       }
       this.logFilePath = status.path;
+      autoDiscovered = status.source === 'auto-discovered';
     }
+    if (autoDiscovered) this.followRelocations();
 
     // Verify the file exists
     if (!fs.existsSync(this.logFilePath)) {
@@ -111,9 +115,16 @@ export class LogWatcher extends EventEmitter {
       return;
     }
 
+    // History first, so the active log is applied last. Only for discovered
+    // logs: an override means exactly that file.
+    if (autoDiscovered) {
+      const active = this.logFilePath;
+      importRetainedLogs(this.db, findRetainedLogs().filter(file => file !== active));
+    }
+
     // Backfill: read entire file from the beginning to catch events that
-    // occurred while the monitor was closed (FR-1.10). DB-level dedup
-    // prevents duplicate rows on subsequent restarts. Done synchronously
+    // occurred while the monitor was closed (FR-1.10). No offset is persisted:
+    // applyLogEvent is safe to replay, so restarts re-read it all. Synchronous
     // so the offset is correct before chokidar starts.
     this.backfill(this.logFilePath);
 
@@ -121,6 +132,9 @@ export class LogWatcher extends EventEmitter {
     // receive change notifications for files inside MSIX package directories
     this.watcher = chokidar.watch(this.logFilePath, {
       persistent: true,
+      // The initial 'add' would look like a rotation and re-read the whole
+      // file straight after the backfill (CGUI-155).
+      ignoreInitial: true,
       usePolling: true,
       interval: 1000,
     });
@@ -149,9 +163,32 @@ export class LogWatcher extends EventEmitter {
     this.isWatching = true;
     console.log(`[logWatcher] Connected — tailing ${this.logFilePath}`);
     this.emit('connected', this.logFilePath);
+  }
 
-    // Start periodic health check
-    this.healthCheckTimer = setInterval(() => this.runHealthCheck(), HEALTH_CHECK_INTERVAL_MS);
+  private followRelocations(): void {
+    this.relocationTimer ??= setInterval(() => {
+      this.checkRelocation().catch(err => console.error('[logWatcher] Relocation check failed:', err));
+    }, RELOCATION_CHECK_MS);
+  }
+
+  /**
+   * Switches to another known log once Desktop is clearly writing there
+   * instead. Desktop leaves the old file behind when it moves, so a frozen log
+   * otherwise looks just like an idle one.
+   */
+  private async checkRelocation(): Promise<void> {
+    const newest = discoverLogPath();
+    if (!newest) return;
+    if (this.isWatching) {
+      if (newest === this.logFilePath) return;
+      const currentMs = this.logFilePath ? lastWrittenMs(this.logFilePath) : null;
+      const newestMs = lastWrittenMs(newest);
+      if (newestMs === null || (currentMs !== null && newestMs - currentMs < STALE_LOG_MS)) return;
+      console.log(`[logWatcher] Claude Desktop now logs to ${newest}, switching`);
+      await this.detach();
+      if (!this.relocationTimer) return; // stop() was called meanwhile
+    }
+    await this.start();
   }
 
   /**
@@ -174,15 +211,11 @@ export class LogWatcher extends EventEmitter {
         const event = parseLogEvent(line);
         if (event) {
           matched++;
-          if (this.handleEvent(event) === 'new') persisted++;
+          if (applyLogEvent(this.db, event) === 'new') persisted++;
           this.emit('event', event);
         }
       }
 
-      if (matched > 0) {
-        this.lastParsedAt = new Date();
-      }
-      this.lastCheckedFileSize = stat.size;
       this.fileOffset = stat.size;
       console.log(`[logWatcher] Backfill complete: ${matched} events parsed, ${persisted} persisted to DB`);
     } catch (err) {
@@ -204,6 +237,7 @@ export class LogWatcher extends EventEmitter {
     if (this.reading) return; // Prevent overlapping reads
     this.reading = true;
 
+    const source = this.watcher;
     let currentSize: number;
     try {
       const stat = fs.statSync(filePath);
@@ -242,7 +276,8 @@ export class LogWatcher extends EventEmitter {
     });
 
     rl.on('close', () => {
-      this.fileOffset = currentSize;
+      // A read still finishing after a switch must not move the new log's offset
+      if (this.watcher === source) this.fileOffset = currentSize;
       this.reading = false;
     });
 
@@ -257,130 +292,70 @@ export class LogWatcher extends EventEmitter {
    * unmatched log if it's a structured line that didn't match.
    */
   private processLine(line: string): void {
+    const structured = isStructuredLine(line);
+    this.updateHealth(structured);
+
     const event = parseLogEvent(line);
 
     if (event) {
       console.log(`[logWatcher:parsed] ${event.type} @ ${event.timestamp}`);
-      this.lastParsedAt = new Date();
-      this.handleEvent(event);
+      applyLogEvent(this.db, event);
       this.emit('event', event);
-      // Clear warning immediately when a parse succeeds
-      if (!this.healthy) {
-        this.healthy = true;
-        this.emitHealthStatus();
-      }
       return;
     }
 
     // Only log structured lines (with timestamp prefix) to unmatched file.
     // Multi-line continuations (JSON bodies etc.) are silently dropped.
-    if (isStructuredLine(line)) {
+    if (structured) {
       writeUnmatchedLine(line);
     }
   }
 
   /**
-   * Persists a parsed event to SQLite. Returns 'new' if a row was written,
-   * 'deduped' if the row already existed, or 'skipped' for event types
-   * with no DB action (e.g. cowork_turn_completed).
+   * Tracks whether the log can still be read, from each newly tailed line.
+   * Any structured line proves it can, whether or not it is an event COG
+   * tracks: an idle Desktop still writes a heartbeat about every minute.
+   * Emits healthStatus when the state changes.
    */
-  private handleEvent(event: LogEvent): 'new' | 'deduped' | 'skipped' {
-    try {
-      switch (event.type) {
-        case 'app_launch':
-          return insertAppLaunch(this.db, event.timestamp) ? 'new' : 'deduped';
-        case 'app_quit':
-          closeAllOpenCoworkSessions(this.db, event.timestamp);
-          return closeAppSession(this.db, event.timestamp) ? 'new' : 'deduped';
-        case 'cowork_session_created':
-          return upsertCoworkSession(
-            this.db, event.sessionId!, event.timestamp,
-            event.data?.projectPath as string | undefined
-          ) ? 'new' : 'deduped';
-        case 'cowork_session_cli_mapped':
-          return updateCoworkSessionCliId(
-            this.db,
-            event.sessionId!,
-            event.data!.cliSessionId as string
-          ) ? 'new' : 'deduped';
-        case 'cowork_turn_started':
-          return insertCoworkTurn(this.db, event.sessionId!, event.timestamp) ? 'new' : 'deduped';
-        case 'cowork_turn_ended':
-          return completeCoworkTurn(this.db, event.sessionId!, event.timestamp) ? 'new' : 'deduped';
-        case 'app_focus':
-          return insertAppFocusEvent(
-            this.db, event.timestamp, event.data!.gapSinceLastMs as number
-          ) ? 'new' : 'deduped';
-        // cowork_turn_completed ([Result] Turn succeeded) is logged but
-        // we use turn_ended (running → idle) for timing since it fires after cleanup
-      }
-    } catch (err) {
-      console.error(`[logWatcher] Failed to persist ${event.type}:`, err);
+  private updateHealth(structured: boolean): void {
+    if (structured) {
+      this.unreadableSince = null;
+      this.setHealthy(true);
+      return;
     }
-    return 'skipped';
-  }
-
-  /**
-   * Checks whether the log file has grown since the last check without
-   * any successful event parses within the stale threshold window.
-   * Emits a healthStatus event when the state changes.
-   */
-  private runHealthCheck(): void {
-    if (!this.logFilePath) return;
-
-    let currentSize: number;
-    try {
-      currentSize = fs.statSync(this.logFilePath).size;
-    } catch {
-      return; // File may be temporarily unavailable during rotation
-    }
-
-    const fileGrew = currentSize > this.lastCheckedFileSize;
-    this.lastCheckedFileSize = currentSize;
-
-    if (!fileGrew) return; // No growth — nothing to warn about
-
     const now = Date.now();
-    const msSinceLastParse = this.lastParsedAt
-      ? now - this.lastParsedAt.getTime()
-      : Infinity;
-
-    const shouldBeHealthy = msSinceLastParse < HEALTH_STALE_THRESHOLD_MS;
-
-    if (shouldBeHealthy !== this.healthy) {
-      this.healthy = shouldBeHealthy;
-      this.emitHealthStatus();
-    }
+    this.unreadableSince ??= now;
+    if (now - this.unreadableSince >= UNREADABLE_THRESHOLD_MS) this.setHealthy(false);
   }
 
-  /**
-   * Emits the current health status to listeners.
-   */
-  private emitHealthStatus(): void {
-    const status: LogHealthStatus = {
-      healthy: this.healthy,
-      lastParsedAt: this.lastParsedAt?.toISOString() ?? null,
-      fileSizeBytes: this.lastCheckedFileSize,
-    };
-    console.log(`[logWatcher] Health status changed: ${this.healthy ? 'OK' : 'WARNING'}`);
+  private setHealthy(healthy: boolean): void {
+    if (healthy === this.healthy) return;
+    this.healthy = healthy;
+    console.log(`[logWatcher] Health status changed: ${healthy ? 'OK' : 'WARNING'}`);
+    const status: LogHealthStatus = { healthy };
     this.emit('healthStatus', status);
+  }
+
+  /** Stops tailing the current log. */
+  private async detach(): Promise<void> {
+    const watcher = this.watcher;
+    this.watcher = null;
+    this.isWatching = false;
+    this.unreadableSince = null;
+    this.fileOffset = 0;
+    this.logFilePath = null;
+    await watcher?.close();
   }
 
   /**
    * Stops the file watcher and cleans up.
    */
   async stop(): Promise<void> {
-    if (this.healthCheckTimer) {
-      clearInterval(this.healthCheckTimer);
-      this.healthCheckTimer = null;
+    if (this.relocationTimer) {
+      clearInterval(this.relocationTimer);
+      this.relocationTimer = null;
     }
-    if (this.watcher) {
-      await this.watcher.close();
-      this.watcher = null;
-    }
-    this.isWatching = false;
-    this.fileOffset = 0;
-    this.logFilePath = null;
+    await this.detach();
     console.log('[logWatcher] Stopped');
     this.emit('disconnected', 'stopped');
   }

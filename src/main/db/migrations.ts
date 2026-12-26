@@ -255,6 +255,57 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE code_sessions ADD COLUMN unpriced_model TEXT;
     `,
   },
+  {
+    version: 10,
+    sql: `
+      -- -----------------------------------------------------------------------
+      -- v10 (CGUI-155): Repair app and Cowork end times.
+      -- Quits replayed from the start of main.log used to close whatever was
+      -- open, so ends landed before their start or days after it. Ends that
+      -- can't be right go back to unknown (NULL, or '' for turns, whose column
+      -- is NOT NULL); replaying a log that still has the real one fills it in.
+      -- -----------------------------------------------------------------------
+
+      -- A quit before the launch, or after a later launch, isn't this session's.
+      UPDATE app_sessions
+      SET quit_at = NULL, duration_seconds = NULL
+      WHERE quit_at < launched_at
+         OR EXISTS (SELECT 1 FROM app_sessions n
+                    WHERE n.launched_at > app_sessions.launched_at
+                      AND n.launched_at < app_sessions.quit_at);
+
+      -- One turn recorded twice because Desktop wrote its start line twice.
+      DELETE FROM cowork_turns
+      WHERE EXISTS (SELECT 1 FROM cowork_turns p
+                    WHERE p.session_id = cowork_turns.session_id
+                      AND p.ended_at = cowork_turns.ended_at
+                      AND (p.started_at < cowork_turns.started_at
+                           OR (p.started_at = cowork_turns.started_at AND p.id < cowork_turns.id))
+                      AND (julianday(cowork_turns.started_at) - julianday(p.started_at)) * 86400 < 5);
+
+      -- A turn can't end before it starts, or outlast the session's next turn
+      -- or the app process it ran in.
+      UPDATE cowork_turns
+      SET ended_at = '', duration_seconds = NULL
+      WHERE ended_at != ''
+        AND (ended_at < started_at
+             OR EXISTS (SELECT 1 FROM cowork_turns n
+                        WHERE n.session_id = cowork_turns.session_id
+                          AND n.started_at > cowork_turns.started_at
+                          AND n.started_at < cowork_turns.ended_at)
+             OR EXISTS (SELECT 1 FROM app_sessions a
+                        WHERE a.launched_at > cowork_turns.started_at
+                          AND a.launched_at < cowork_turns.ended_at));
+
+      -- Session totals come from finished turns only. An end with no finished
+      -- turn behind it was an app quit, which says nothing about the session.
+      UPDATE cowork_sessions
+      SET turn_count = (SELECT COUNT(*) FROM cowork_turns t
+                        WHERE t.session_id = cowork_sessions.session_id AND t.ended_at != ''),
+          ended_at   = (SELECT MAX(t.ended_at) FROM cowork_turns t
+                        WHERE t.session_id = cowork_sessions.session_id AND t.ended_at != '');
+    `,
+  },
 ];
 
 /**
