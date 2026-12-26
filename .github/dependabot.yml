@@ -1,0 +1,35 @@
+# From tkforgeworks/.github templates/dependabot.yml. Weekly and grouped.
+#
+# target-branch: every entry names the ACTIVE release branch (vX.Y.Z/main),
+# so update PRs land where the next release is built, not on main. Change all
+# of them each time a new release branch is cut. Dependabot reads this file
+# only from the default branch, so the change goes in a PR straight into main
+# (org docs/branching-and-release.md, "Dependabot"). Security updates ignore
+# target-branch and always open against main: retarget those by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: v2.0.2/main   # the active release branch
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /
+    target-branch: v2.0.2/main   # the active release branch
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+    # Electron 41 and react-router 6.x are held on purpose because COG is
+    # moving to Flutter. Decision, accepted advisories and reopen triggers:
+    # https://github.com/tkforgeworks/.github/blob/main/docs/cog-flutter-plan.md
+    ignore:
+      - dependency-name: electron
+        update-types: ["version-update:semver-major"]
+      - dependency-name: react-router-dom
+        update-types: ["version-update:semver-major"]
